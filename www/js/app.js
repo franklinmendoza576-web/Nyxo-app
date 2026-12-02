@@ -322,6 +322,26 @@ class NyxoApp {
       }
       if (!navigator.onLine) {
         await this.fallbackOfflineLibrary();
+      } else if (this.currentTrack && !this.currentTrack.isLive && !this.currentTrack._retriedHost) {
+        // Invalidar instancia fallida y reintentar resolver el audio completo una vez en otro servidor
+        const failedTrack = { ...this.currentTrack, _retriedHost: true, streamUrl: "" };
+        this.catalog.invalidateStreamCache(this.currentTrack);
+        const seq = this.playSeq;
+        try {
+          const alt = await this.catalog.resolveFullTrack(failedTrack);
+          if (seq === this.playSeq && alt?.streamUrl) {
+            this.currentTrack = { ...failedTrack, ...alt, _retriedHost: true };
+            if (this.queue[this.queueIndex]?.id === failedTrack.id) this.queue[this.queueIndex] = this.currentTrack;
+            this.audio.src = this.currentTrack.streamUrl;
+            this.audio.load();
+            await this.audio.play();
+            return;
+          }
+        } catch (_) {}
+        if (seq === this.playSeq) {
+          this.showToast("No se pudo cargar este audio; saltando al siguiente.", true);
+          this.playNext(true);
+        }
       } else {
         this.showToast("No se pudo cargar este audio; saltando al siguiente.", true);
         this.playNext(true);
@@ -905,6 +925,30 @@ class NyxoApp {
         }
       }, 2000);
     } else {
+      const needsResolve =
+        !track.isLive &&
+        (!track.streamUrl ||
+          track.isPreview ||
+          track.source === "itunes" ||
+          track.source === "deezer" ||
+          (Number(track.duration || 0) > 0 && Number(track.duration || 0) < 60));
+
+      if (needsResolve) {
+        this.updateMediaSession(track);
+        this.updateChrome();
+        document.getElementById("durTime").textContent = "…";
+        document.getElementById("npDurTime").textContent = "Buscando…";
+        const resolved = await this.catalog.resolveFullTrack(track);
+        if (seq !== this.playSeq) return;
+        if (!resolved || !resolved.streamUrl) {
+          this.showToast(`No se encontro pista completa (>60s) para '${track.title}'.`, true);
+          if (this.queue.length > 1) this.playNext(true);
+          return;
+        }
+        track = { ...track, ...resolved, isPreview: false, isFullTrack: true };
+        this.queue[idx] = track;
+        this.currentTrack = track;
+      }
       this.audio.src = track.streamUrl;
       this.audio.load();
     }
@@ -1106,6 +1150,17 @@ class NyxoApp {
     await this.renderCurrentView();
     this.showToast(`Descargando '${track.title}' a IndexedDB...`);
     try {
+      const needsResolve =
+        !track.streamUrl ||
+        track.isPreview ||
+        track.source === "itunes" ||
+        track.source === "deezer" ||
+        (Number(track.duration || 0) > 0 && Number(track.duration || 0) < 60);
+      if (needsResolve) {
+        const resolved = await this.catalog.resolveFullTrack(track);
+        if (!resolved?.streamUrl) throw new Error("Sin pista completa");
+        track = { ...track, ...resolved };
+      }
       const { blob, mimeType } = await downloadBlobWithFallback(track.streamUrl, 45000);
       let covBlob = null;
       if (track.coverUrl) {

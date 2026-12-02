@@ -1,6 +1,13 @@
-// Buscador musical hibrido para Nyxo Android/Web:
-// Combina iTunes Search + Deezer API (metadatos exactos + previews oficiales)
-// con Audius + Internet Archive + Piped opcional (pistas completas) y Radios en vivo.
+// Buscador musical hibrido y resolucion de pistas completas para Nyxo Android/Web:
+// - Pool actualizado de Piped + Invidious consultado en paralelo junto con Audius (timeout <= 3.5s)
+// - Cache de la instancia mas rapida por sesion y cooldown de servidores caidos
+// - iTunes / Deezer solo para metadatos exactos y portadas; resolucion automatica de audio completo (>60s) al reproducir/descargar
+
+const HTTP_TIMEOUT_MS = 3500;
+const INSTANCE_COOLDOWN_MS = 90000;
+const MIN_FULL_DURATION_SEC = 60;
+const MOBILE_UA =
+  "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
 
 const AUDIUS_BASE = "https://api.audius.co/v1";
 const AUDIUS_APP = "Nyxo";
@@ -8,21 +15,89 @@ const DEEZER_BASE = "https://api.deezer.com";
 const ITUNES_SEARCH_URL = "https://itunes.apple.com/search";
 const ARCHIVE_SEARCH_URL = "https://archive.org/advancedsearch.php";
 const ARCHIVE_META_URL = "https://archive.org/metadata";
-const PIPED_INSTANCES = [
-  "https://pipedapi.kavin.rocks",
-  "https://pipedapi.adminforge.de",
-  "https://api.piped.private.coffee",
+
+const INVIDIOUS_REGISTRY_URL = "https://api.invidious.io/instances.json?sort_by=health";
+const PIPED_UPTIME_SUMMARY_URL =
+  "https://raw.githubusercontent.com/TeamPiped/piped-uptime/master/history/summary.json";
+
+const DEFAULT_INVIDIOUS_INSTANCES = [
+  "https://yt.chocolatemoo53.com",
+  "https://inv.nadeko.net",
+  "https://invidious.nerdvpn.de",
+  "https://yewtu.be",
+  "https://invidious.tiekoetter.com",
+  "https://invidious.perennialte.ch",
+  "https://invidious.private.coffee",
+  "https://invidious.fdn.fr",
+  "https://yt.artemislena.eu",
+  "https://iv.datura.network",
 ];
+
+const DEFAULT_PIPED_INSTANCES = [
+  "https://api.piped.private.coffee",
+  "https://pipedapi.ducks.party",
+  "https://pipedapi.kavin.rocks",
+  "https://pipedapi-libre.kavin.rocks",
+  "https://piped-api.lunar.icu",
+  "https://yapi.vyper.me",
+  "https://api.looleh.xyz",
+  "https://pipedapi.adminforge.de",
+  "https://pdapi.vern.cc",
+  "https://api.piped.yt",
+  "https://piapi.ggtyler.dev",
+  "https://pipedapi.reallyaweso.me",
+];
+
 const RADIO_HOSTS = [
   "https://de1.api.radio-browser.info",
   "https://all.api.radio-browser.info",
 ];
 
-const REMIX_WORDS = ["remix", "bootleg", "mashup", "rework", "karaoke", "instrumental", "8d", "slowed", "sped up", "cover", "tributo"];
-const NOISY_TAGS_RE = /\s*[\(\[](?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video|visualizer)|video\s*oficial|audio\s*oficial|lyrics?|letra(?:\s*\/\s*lyrics)?|hd|4k|remastered|feat\.?[^\)\]]*|ft\.?[^\)\]]*)[\)\]]/gi;
+const REMIX_WORDS = [
+  "remix",
+  "bootleg",
+  "mashup",
+  "rework",
+  "karaoke",
+  "instrumental",
+  "8d",
+  "slowed",
+  "sped up",
+  "cover",
+  "tributo",
+  "432",
+  "nightcore",
+];
+const NOISY_TAGS_RE =
+  /\s*[\(\[](?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video|visualizer)|video\s*oficial|audio\s*oficial|letra(?:\s*\/\s*lyrics)?|lyrics?|hd|4k|remastered|visualizer|en\s+vivo|live|feat\.?[^\)\]]*|ft\.?[^\)\]]*)[\)\]]/gi;
+const TRAILING_YT_NOISE_RE = /\s*(?:-|–|—|\|)?\s*(?:official\s*(?:music\s*)?(?:video|audio)|video\s*oficial|audio\s*oficial|video\s*letra|video|lyrics?)$/i;
 const STOPWORDS = new Set([
-  "de", "del", "la", "las", "el", "los", "y", "e", "o", "en", "a", "con", "por", "para", "un", "una",
-  "the", "of", "and", "in", "on", "to", "for", "with", "feat", "ft",
+  "de",
+  "del",
+  "la",
+  "las",
+  "el",
+  "los",
+  "y",
+  "e",
+  "o",
+  "en",
+  "a",
+  "con",
+  "por",
+  "para",
+  "un",
+  "una",
+  "the",
+  "of",
+  "and",
+  "in",
+  "on",
+  "to",
+  "for",
+  "with",
+  "feat",
+  "ft",
 ]);
 
 export function normalizeText(str) {
@@ -43,6 +118,29 @@ function getQueryTokens(query) {
   return meaningful.length ? meaningful : raw;
 }
 
+function stripTitleVariants(str) {
+  return String(str || "")
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function getSessionCache(key) {
+  try {
+    return globalThis.sessionStorage?.getItem(key) || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function setSessionCache(key, val) {
+  try {
+    if (!globalThis.sessionStorage) return;
+    if (val) globalThis.sessionStorage.setItem(key, String(val));
+    else globalThis.sessionStorage.removeItem(key);
+  } catch (_) {}
+}
+
 export function resolveAudiusMeta(rawTitle, uploader, isVerified, queryHint = "") {
   const cleaned = String(rawTitle || "Sin titulo").replace(NOISY_TAGS_RE, "").trim() || "Sin titulo";
   const up = String(uploader || "Artista Audius").trim();
@@ -58,14 +156,12 @@ export function resolveAudiusMeta(rawTitle, uploader, isVerified, queryHint = ""
       if (left && right) {
         const leftNorm = normalizeText(left);
         const rightNorm = normalizeText(right);
-        // 1. Coincidencia clara con uploader
         if (upNorm && (upNorm.includes(leftNorm) || leftNorm.includes(upNorm))) {
           return { title: right, artist: up };
         }
         if (upNorm && (upNorm.includes(rightNorm) || rightNorm.includes(upNorm))) {
           return { title: left, artist: up };
         }
-        // 2. Evitar invertir titulo/artista cuando left coincide con la cancion buscada
         const tokens = getQueryTokens(queryHint);
         if (tokens.length) {
           const leftHits = tokens.filter((t) => leftNorm.includes(t)).length;
@@ -77,7 +173,6 @@ export function resolveAudiusMeta(rawTitle, uploader, isVerified, queryHint = ""
             return { title: right, artist: isVerified ? up : left };
           }
         }
-        // 3. Convencion estandar Artista - Cancion si left es corto
         if (left.length <= 34) {
           return { title: right, artist: isRemix && upNorm !== leftNorm ? `${left} (${up})` : left };
         }
@@ -88,9 +183,57 @@ export function resolveAudiusMeta(rawTitle, uploader, isVerified, queryHint = ""
   return { title: cleaned, artist: isRemix ? `${up} (Remix)` : up };
 }
 
+export function cleanVideoTrackMeta(rawTitle, channelName, queryHint = "") {
+  let cleaned = String(rawTitle || "Sin titulo")
+    .replace(NOISY_TAGS_RE, " ")
+    .replace(TRAILING_YT_NOISE_RE, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) cleaned = String(rawTitle || "Sin titulo").trim();
+
+  const chClean = String(channelName || "Artista")
+    .replace(/\s*-\s*Topic$/i, "")
+    .replace(/VEVO$/i, "")
+    .trim() || "Artista";
+
+  for (const sep of [" - ", " – ", " — "]) {
+    if (cleaned.includes(sep)) {
+      const idx = cleaned.indexOf(sep);
+      const left = cleaned.slice(0, idx).trim();
+      const right = cleaned.slice(idx + sep.length).replace(TRAILING_YT_NOISE_RE, "").trim();
+      if (left && right) {
+        const lNorm = normalizeText(left);
+        const rNorm = normalizeText(right);
+        const chNorm = normalizeText(chClean);
+        if (chNorm && (chNorm.includes(lNorm) || lNorm.includes(chNorm))) {
+          return { title: right, artist: left };
+        }
+        if (chNorm && (chNorm.includes(rNorm) || rNorm.includes(chNorm))) {
+          return { title: left, artist: right };
+        }
+        const tokens = getQueryTokens(queryHint);
+        if (tokens.length) {
+          const lHits = tokens.filter((t) => lNorm.includes(t)).length;
+          const rHits = tokens.filter((t) => rNorm.includes(t)).length;
+          if (lHits > rHits && right.length <= 42) {
+            return { title: left, artist: right };
+          }
+          if (rHits > lHits && left.length <= 42) {
+            return { title: right, artist: left };
+          }
+        }
+        if (left.length <= 40) return { title: right, artist: left };
+        return { title: left, artist: right };
+      }
+    }
+  }
+  return { title: cleaned, artist: chClean };
+}
+
 export function scoreTrackRelevance(track, query) {
   const qNorm = normalizeText(query);
-  if (!qNorm) return track.source === "audius" || track.source === "piped" ? 40 : 20;
+  const isFull = Boolean(track.isFullTrack || Number(track.duration || 0) >= MIN_FULL_DURATION_SEC);
+  if (!qNorm) return isFull ? 60 : 10;
 
   const tNorm = normalizeText(track.title);
   const aNorm = normalizeText(track.artist);
@@ -112,16 +255,19 @@ export function scoreTrackRelevance(track, query) {
     else score += (allHits / tokens.length) * 30 - (tokens.length - allHits) * 35;
   }
 
-  // Penalizar remixes/karaokes/covers no pedidos cuando se busca el tema original
   const wantsVariant = REMIX_WORDS.some((w) => qNorm.includes(w));
   if (!wantsVariant && REMIX_WORDS.some((w) => tNorm.includes(w) || aNorm.includes(w))) {
-    score -= 45;
+    score -= 55;
   }
 
-  // Bonificacion a fuentes con metadatos discograficos limpios o pistas completas relevantes
-  if (track.source === "itunes" || track.source === "deezer") score += 28;
-  if (track.source === "piped") score += 24;
-  if (track.duration >= 60 && score > 20) score += 14;
+  // Priorizar siempre pistas completas (>60s) sobre previews de 30s (iTunes/Deezer)
+  if (track.isPreview || track.source === "itunes" || track.source === "deezer") {
+    score -= 45;
+  } else if (isFull) {
+    score += 75;
+    if (track.source === "piped" || track.source === "invidious") score += 20;
+  }
+
   return score;
 }
 
@@ -138,7 +284,8 @@ function parseDurationStr(raw) {
   return 0;
 }
 
-async function httpGetJson(url, params = {}, timeoutMs = 5500) {
+async function httpGetJson(url, params = {}, timeoutMs = HTTP_TIMEOUT_MS, extraHeaders = {}) {
+  const safeTimeout = Math.min(Math.max(400, Number(timeoutMs) || HTTP_TIMEOUT_MS), HTTP_TIMEOUT_MS);
   const u = new URL(url);
   Object.entries(params).forEach(([k, v]) => {
     if (Array.isArray(v)) {
@@ -150,20 +297,36 @@ async function httpGetJson(url, params = {}, timeoutMs = 5500) {
 
   const capHttp = globalThis.Capacitor?.Plugins?.CapacitorHttp;
   if (capHttp && globalThis.Capacitor?.isNativePlatform?.()) {
-    const resp = await capHttp.get({
-      url: u.toString(),
-      headers: { Accept: "application/json" },
-      connectTimeout: timeoutMs,
-      readTimeout: timeoutMs,
+    let timer;
+    const reqPromise = capHttp
+      .get({
+        url: u.toString(),
+        headers: { Accept: "application/json", "User-Agent": MOBILE_UA, ...extraHeaders },
+        connectTimeout: safeTimeout,
+        readTimeout: safeTimeout,
+      })
+      .then((resp) => {
+        if (resp.status >= 400) throw new Error(`HTTP ${resp.status}`);
+        return typeof resp.data === "string" ? JSON.parse(resp.data) : resp.data;
+      });
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Timeout ${safeTimeout}ms`)), safeTimeout);
     });
-    if (resp.status >= 400) throw new Error(`HTTP ${resp.status}`);
-    return typeof resp.data === "string" ? JSON.parse(resp.data) : resp.data;
+    try {
+      return await Promise.race([reqPromise, timeoutPromise]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const timer = setTimeout(() => ctrl.abort(), safeTimeout);
   try {
-    const res = await fetch(u.toString(), { signal: ctrl.signal, headers: { Accept: "application/json" } });
+    const headers = { Accept: "application/json", ...extraHeaders };
+    if (typeof globalThis.window === "undefined") {
+      headers["User-Agent"] = MOBILE_UA;
+    }
+    const res = await fetch(u.toString(), { signal: ctrl.signal, headers });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return await res.json();
   } finally {
@@ -177,7 +340,8 @@ export async function downloadBlobWithFallback(url, timeoutMs = 25000) {
     const resp = await capHttp.get({
       url,
       responseType: "blob",
-      connectTimeout: timeoutMs,
+      headers: { "User-Agent": MOBILE_UA },
+      connectTimeout: Math.min(timeoutMs, HTTP_TIMEOUT_MS),
       readTimeout: timeoutMs,
     });
     if (resp.status >= 400) throw new Error(`HTTP ${resp.status}`);
@@ -194,7 +358,8 @@ export async function downloadBlobWithFallback(url, timeoutMs = 25000) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { signal: ctrl.signal });
+    const headers = typeof globalThis.window === "undefined" ? { "User-Agent": MOBILE_UA } : undefined;
+    const res = await fetch(url, { signal: ctrl.signal, headers });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const blob = await res.blob();
     return { blob, mimeType: res.headers.get("content-type") || blob.type || "audio/mpeg" };
@@ -208,6 +373,114 @@ export class NyxoCatalogService {
     this.db = db;
     this._searchCache = new Map();
     this._suggestCache = new Map();
+    this._streamUrlCache = new Map();
+    this._resolvedTrackCache = new Map();
+
+    this._invidiousPool = [...DEFAULT_INVIDIOUS_INSTANCES];
+    this._pipedPool = [...DEFAULT_PIPED_INSTANCES];
+    this._fastestInvidious = getSessionCache("nyxo_fast_invidious");
+    this._fastestPiped = getSessionCache("nyxo_fast_piped");
+    this._deadInstances = new Map();
+    this._poolsRefreshed = false;
+    this._poolRefreshPromise = null;
+  }
+
+  _isDead(host) {
+    const exp = this._deadInstances.get(host);
+    if (!exp) return false;
+    if (exp <= Date.now()) {
+      this._deadInstances.delete(host);
+      return false;
+    }
+    return true;
+  }
+
+  _markDead(host) {
+    if (!host) return;
+    this._deadInstances.set(host, Date.now() + INSTANCE_COOLDOWN_MS);
+    if (this._fastestInvidious === host) {
+      this._fastestInvidious = null;
+      setSessionCache("nyxo_fast_invidious", null);
+    }
+    if (this._fastestPiped === host) {
+      this._fastestPiped = null;
+      setSessionCache("nyxo_fast_piped", null);
+    }
+  }
+
+  _refreshPoolsInBackground() {
+    if (this._poolsRefreshed || this._poolRefreshPromise) return;
+    this._poolRefreshPromise = Promise.allSettled([
+      httpGetJson(INVIDIOUS_REGISTRY_URL, {}, HTTP_TIMEOUT_MS).then((list) => {
+        if (!Array.isArray(list)) return;
+        const fresh = list
+          .filter((row) => Array.isArray(row) && row[1]?.type === "https" && row[1]?.uri)
+          .sort((a, b) => Number(Boolean(b[1]?.api)) - Number(Boolean(a[1]?.api)))
+          .map((row) => String(row[1].uri).replace(/\/$/, ""));
+        this._invidiousPool = [...new Set([...fresh, ...this._invidiousPool])];
+      }),
+      httpGetJson(PIPED_UPTIME_SUMMARY_URL, {}, HTTP_TIMEOUT_MS).then((list) => {
+        if (!Array.isArray(list)) return;
+        const fresh = list
+          .filter((item) => item?.status === "up" && item?.url)
+          .map((item) => {
+            try {
+              return new URL(item.url).origin;
+            } catch (_) {
+              return "";
+            }
+          })
+          .filter(Boolean);
+        this._pipedPool = [...new Set([...fresh, ...this._pipedPool])];
+      }),
+    ]).finally(() => {
+      this._poolsRefreshed = true;
+      this._poolRefreshPromise = null;
+    });
+  }
+
+  async _racePool(pool, cacheProp, storageKey, workerFn, maxParallel = 8) {
+    this._refreshPoolsInBackground();
+
+    const cachedHost = this[cacheProp];
+    if (cachedHost && !this._isDead(cachedHost)) {
+      try {
+        const res = await workerFn(cachedHost);
+        if (res != null) return { host: cachedHost, data: res };
+      } catch (_) {
+        this._markDead(cachedHost);
+      }
+    }
+
+    let active = pool.filter((h) => h && h !== cachedHost && !this._isDead(h));
+    if (!active.length) {
+      // Si todas expiraron en cooldown reciente, reintentar pool base completo
+      for (const h of pool) this._deadInstances.delete(h);
+      active = pool.filter(Boolean);
+    }
+
+    const candidates = active.slice(0, maxParallel);
+    if (!candidates.length) return null;
+
+    try {
+      const winner = await Promise.any(
+        candidates.map(async (host) => {
+          try {
+            const data = await workerFn(host);
+            if (data == null) throw new Error("Empty result");
+            return { host, data };
+          } catch (err) {
+            this._markDead(host);
+            throw err;
+          }
+        })
+      );
+      this[cacheProp] = winner.host;
+      setSessionCache(storageKey, winner.host);
+      return winner;
+    } catch (_) {
+      return null;
+    }
   }
 
   async _enrich(tracks) {
@@ -228,7 +501,191 @@ export class NyxoCatalogService {
     });
   }
 
-  // --- 1. iTunes Search API (metadatos oficiales + previews M4A limpias) ---
+  // --- 1. Invidious (pool en paralelo + cache de instancia rapida + proxy audio local=true) ---
+
+  async searchInvidious(query = "", limit = 12) {
+    const clean = query.trim();
+    if (!clean) return [];
+    const winner = await this._racePool(
+      this._invidiousPool,
+      "_fastestInvidious",
+      "nyxo_fast_invidious",
+      async (host) => {
+        const list = await httpGetJson(`${host}/api/v1/search`, { q: clean, type: "video" }, HTTP_TIMEOUT_MS);
+        if (!Array.isArray(list) || !list.length) return null;
+        return list;
+      }
+    );
+    if (!winner) return [];
+
+    const out = [];
+    for (const item of winner.data) {
+      const vid = String(item?.videoId || "").trim();
+      const dur = Number(item?.lengthSeconds || 0);
+      if (!vid || item.liveNow || dur < MIN_FULL_DURATION_SEC || dur > 1200) continue;
+      const { title, artist } = cleanVideoTrackMeta(item.title, item.author, clean);
+      const thumb =
+        item.videoThumbnails?.find((th) => th.quality === "high" || th.width >= 400)?.url ||
+        item.videoThumbnails?.[0]?.url ||
+        `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;
+      out.push({
+        id: `yt:${vid}`,
+        videoId: vid,
+        title,
+        artist,
+        album: "Completa · Invidious",
+        genre: "Musica",
+        duration: dur,
+        source: "invidious",
+        remoteId: vid,
+        streamUrl: "",
+        coverUrl: thumb,
+        isLive: false,
+        isFullTrack: true,
+        isPreview: false,
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
+  // --- 2. Piped (pool en paralelo + cache de instancia rapida) ---
+
+  async searchPipedFast(query = "", limit = 12) {
+    const clean = query.trim();
+    if (!clean) return [];
+    const winner = await this._racePool(
+      this._pipedPool,
+      "_fastestPiped",
+      "nyxo_fast_piped",
+      async (host) => {
+        const res = await httpGetJson(`${host}/search`, { q: clean, filter: "music_songs" }, HTTP_TIMEOUT_MS);
+        const items = Array.isArray(res) ? res : res?.items;
+        if (!Array.isArray(items) || !items.length) return null;
+        return items;
+      }
+    );
+    if (!winner) return [];
+
+    const out = [];
+    for (const it of winner.data) {
+      const vidMatch = String(it?.url || "").match(/(?:v=|\/)([A-Za-z0-9_-]{11})/);
+      const vid = vidMatch ? vidMatch[1] : "";
+      const dur = Number(it?.duration || 0);
+      if (!vid || it.isShort || dur < MIN_FULL_DURATION_SEC || dur > 1200) continue;
+      const { title, artist } = cleanVideoTrackMeta(it.title, it.uploaderName, clean);
+      out.push({
+        id: `yt:${vid}`,
+        videoId: vid,
+        title,
+        artist,
+        album: "Completa · Piped",
+        genre: "Musica",
+        duration: dur,
+        source: "piped",
+        remoteId: vid,
+        streamUrl: "",
+        coverUrl: it.thumbnail || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+        isLive: false,
+        isFullTrack: true,
+        isPreview: false,
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
+  // --- Resolucion de stream de audio real (>60s) para un videoId via Piped o Invidious ---
+
+  async resolveYoutubeAudioUrl(videoId) {
+    const vid = String(videoId || "").trim();
+    if (!vid) return null;
+
+    const cached = this._streamUrlCache.get(vid);
+    if (cached && cached.exp > Date.now()) return cached.info;
+
+    // 1. Intentar stream desde instancia Invidious rapida (proxy local=true audio/mp4 evita 403 por IP)
+    const invWinner = await this._racePool(
+      this._invidiousPool,
+      "_fastestInvidious",
+      "nyxo_fast_invidious",
+      async (host) => {
+        const video = await httpGetJson(`${host}/api/v1/videos/${encodeURIComponent(vid)}`, {}, HTTP_TIMEOUT_MS);
+        const adaptive = (video?.adaptiveFormats || []).filter(
+          (f) => String(f.type || "").startsWith("audio/") && f.itag
+        );
+        const dur = Number(video?.lengthSeconds || 0);
+        if (dur > 0 && dur < MIN_FULL_DURATION_SEC) return null;
+
+        if (adaptive.length) {
+          adaptive.sort((a, b) => {
+            const aMp4 = String(a.type || "").includes("audio/mp4") ? 1 : 0;
+            const bMp4 = String(b.type || "").includes("audio/mp4") ? 1 : 0;
+            if (aMp4 !== bMp4) return bMp4 - aMp4;
+            const aPref = Number(a.itag) === 140 ? 1 : 0;
+            const bPref = Number(b.itag) === 140 ? 1 : 0;
+            if (aPref !== bPref) return bPref - aPref;
+            return Number(b.bitrate || 0) - Number(a.bitrate || 0);
+          });
+          const best = adaptive[0];
+          const url = `${host}/latest_version?id=${encodeURIComponent(vid)}&itag=${encodeURIComponent(best.itag)}&local=true`;
+          return { url, duration: dur, source: "invidious", host };
+        }
+
+        const fallbackFmt = (video?.formatStreams || []).find((f) => f.itag);
+        if (fallbackFmt) {
+          const url = `${host}/latest_version?id=${encodeURIComponent(vid)}&itag=${encodeURIComponent(fallbackFmt.itag)}&local=true`;
+          return { url, duration: dur, source: "invidious", host };
+        }
+        return null;
+      },
+      6
+    );
+    if (invWinner?.data?.url) {
+      this._streamUrlCache.set(vid, { exp: Date.now() + 25 * 60 * 1000, info: invWinner.data });
+      return invWinner.data;
+    }
+
+    // 2. Fallback Piped /streams/{vid}
+    const pipedWinner = await this._racePool(
+      this._pipedPool,
+      "_fastestPiped",
+      "nyxo_fast_piped",
+      async (host) => {
+        const streamData = await httpGetJson(`${host}/streams/${encodeURIComponent(vid)}`, {}, HTTP_TIMEOUT_MS);
+        const audioList = (streamData?.audioStreams || []).filter((a) => a.url && Number(a.bitrate || 0) > 0);
+        const dur = Number(streamData?.duration || 0);
+        if (!audioList.length || (dur > 0 && dur < MIN_FULL_DURATION_SEC)) return null;
+        audioList.sort((a, b) => {
+          const aM4a = String(a.mimeType || "").includes("mp4") ? 1 : 0;
+          const bM4a = String(b.mimeType || "").includes("mp4") ? 1 : 0;
+          if (aM4a !== bM4a) return bM4a - aM4a;
+          return Number(b.bitrate || 0) - Number(a.bitrate || 0);
+        });
+        return { url: audioList[0].url, duration: dur, source: "piped", host };
+      },
+      6
+    );
+    if (pipedWinner?.data?.url) {
+      this._streamUrlCache.set(vid, { exp: Date.now() + 25 * 60 * 1000, info: pipedWinner.data });
+      return pipedWinner.data;
+    }
+
+    return null;
+  }
+
+  invalidateStreamCache(track) {
+    if (!track) return;
+    const vid = track.videoId || (String(track.id || "").startsWith("yt:") ? track.id.slice(3) : "");
+    if (vid) {
+      const old = this._streamUrlCache.get(vid);
+      if (old?.info?.host) this._markDead(old.info.host);
+      this._streamUrlCache.delete(vid);
+    }
+    this._resolvedTrackCache.delete(track.id);
+  }
+
+  // --- 3. iTunes Search API & Deezer (SOLO metadatos exactos y portadas oficiales, nunca audio final de 30s) ---
 
   async searchItunes(query = "", limit = 10) {
     const clean = query.trim();
@@ -236,70 +693,76 @@ export class NyxoCatalogService {
     const json = await httpGetJson(
       ITUNES_SEARCH_URL,
       { term: clean, entity: "song", media: "music", limit },
-      4000
+      HTTP_TIMEOUT_MS
     );
     const out = [];
     for (const row of json?.results || []) {
-      const preview = String(row.previewUrl || "").trim();
       const title = String(row.trackName || "").trim();
       const artist = String(row.artistName || "").trim();
-      if (!preview || !title || !artist) continue;
+      if (!title || !artist) continue;
       const art = String(row.artworkUrl100 || row.artworkUrl60 || "").replace("100x100bb", "600x600bb");
       const album = String(row.collectionName || "").trim();
+      const trackSec = Math.round(Number(row.trackTimeMillis || 0) / 1000);
       out.push({
         id: `itunes:${row.trackId}`,
         title,
         artist,
-        album: album ? `${album} · Preview 30s` : "Preview oficial 30s",
+        album: album || "Catálogo Oficial",
         genre: String(row.primaryGenreName || "Musica"),
-        duration: 30,
+        duration: trackSec >= MIN_FULL_DURATION_SEC ? trackSec : 0,
         source: "itunes",
         remoteId: String(row.trackId),
-        streamUrl: preview,
+        streamUrl: "",
+        previewUrl: String(row.previewUrl || "").trim(),
         coverUrl: art,
         isLive: false,
+        isFullTrack: false,
+        isPreview: true,
       });
     }
     return out;
   }
-
-  // --- 2. Deezer Search API (metadatos exactos + previews MP3 oficiales) ---
 
   async searchDeezer(query = "", limit = 10) {
     const clean = query.trim();
     const url = clean ? `${DEEZER_BASE}/search` : `${DEEZER_BASE}/chart/0/tracks`;
     const params = clean ? { q: clean, limit } : { limit };
-    const json = await httpGetJson(url, params, 4200);
+    const json = await httpGetJson(url, params, HTTP_TIMEOUT_MS);
     const out = [];
     for (const item of json?.data || []) {
-      const preview = String(item.preview || "").trim();
       const title = String(item.title || "").trim();
       const artist = String(item.artist?.name || "").trim();
-      if (!preview || !title || !artist) continue;
+      if (!title || !artist) continue;
       const albumObj = item.album || {};
       const albTitle = String(albumObj.title || "").trim();
       const coverUrl = albumObj.cover_big || albumObj.cover_medium || albumObj.cover || "";
+      const fullSec = Number(item.duration || 0);
       out.push({
         id: `deezer:${item.id}`,
         title,
         artist,
-        album: albTitle ? `${albTitle} · Preview 30s` : "Preview oficial 30s",
-        genre: "Oficial 30s",
-        duration: 30,
+        album: albTitle || "Catálogo Oficial",
+        genre: "Oficial",
+        duration: fullSec >= MIN_FULL_DURATION_SEC ? fullSec : 0,
         source: "deezer",
         remoteId: String(item.id),
-        streamUrl: preview,
+        streamUrl: "",
+        previewUrl: String(item.preview || "").trim(),
         coverUrl,
         isLive: false,
+        isFullTrack: false,
+        isPreview: true,
       });
     }
     return out;
   }
 
-  // --- 3. Audius (pistas completas con parseo y filtrado de relevancia) ---
+  // --- 4. Audius (pistas completas >= 60s) ---
 
   _audiusToTrack(item, queryHint = "") {
     if (!item || item.is_streamable === false || !item.id) return null;
+    const dur = Number(item.duration || 0);
+    if (dur > 0 && dur < MIN_FULL_DURATION_SEC) return null;
     const art = item.artwork || {};
     const coverUrl = art["480x480"] || art["150x150"] || art["1000x1000"] || "";
     const user = item.user || {};
@@ -311,12 +774,14 @@ export class NyxoCatalogService {
       artist,
       album: "Audius · Completa",
       genre: item.genre || "",
-      duration: Number(item.duration || 0),
+      duration: dur,
       source: "audius",
       remoteId: String(item.id),
       streamUrl: `${AUDIUS_BASE}/tracks/${item.id}/stream?app_name=${AUDIUS_APP}`,
       coverUrl,
       isLive: false,
+      isFullTrack: dur >= MIN_FULL_DURATION_SEC || dur === 0,
+      isPreview: false,
     };
   }
 
@@ -331,13 +796,13 @@ export class NyxoCatalogService {
     if (!clean) {
       const params = { app_name: AUDIUS_APP, limit };
       if (genre && genre !== "Todos") params.genre = genre;
-      const json = await httpGetJson(`${AUDIUS_BASE}/tracks/trending`, params, 5500);
+      const json = await httpGetJson(`${AUDIUS_BASE}/tracks/trending`, params, HTTP_TIMEOUT_MS);
       data = json.data || [];
     } else {
       const json = await httpGetJson(
         `${AUDIUS_BASE}/tracks/search`,
         { query: clean, app_name: AUDIUS_APP, limit: Math.min(40, limit + 10) },
-        5500
+        HTTP_TIMEOUT_MS
       );
       data = json.data || [];
     }
@@ -353,49 +818,7 @@ export class NyxoCatalogService {
     return this._enrich(items);
   }
 
-  // --- 4. Piped opcional (si alguna instancia publica responde rapido con stream directo) ---
-
-  async searchPipedFast(query = "", limit = 6) {
-    const clean = query.trim();
-    if (!clean) return [];
-    for (const host of PIPED_INSTANCES) {
-      try {
-        const res = await httpGetJson(`${host}/search`, { q: clean, filter: "music_songs" }, 2200);
-        const list = Array.isArray(res) ? res : res?.items || [];
-        const candidates = list.filter((it) => it?.url && (it.duration || 0) >= 35).slice(0, limit);
-        if (!candidates.length) continue;
-        const resolved = await Promise.allSettled(
-          candidates.slice(0, 4).map(async (it) => {
-            const vidMatch = String(it.url).match(/(?:v=|\/)([A-Za-z0-9_-]{11})/);
-            const vid = vidMatch ? vidMatch[1] : "";
-            if (!vid) return null;
-            const streamData = await httpGetJson(`${host}/streams/${vid}`, {}, 2200);
-            const audioList = (streamData?.audioStreams || []).filter((a) => a.url && Number(a.bitrate || 0) > 0);
-            if (!audioList.length) return null;
-            audioList.sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
-            return {
-              id: `piped:${vid}`,
-              title: String(it.title || streamData.title || "Sin titulo").trim(),
-              artist: String(it.uploaderName || streamData.uploader || "Artista").replace(/\s*-\s*Topic$/i, "").trim(),
-              album: "Completa",
-              genre: "Musica",
-              duration: Number(it.duration || streamData.duration || 0),
-              source: "piped",
-              remoteId: vid,
-              streamUrl: audioList[0].url,
-              coverUrl: it.thumbnail || streamData.thumbnailUrl || "",
-              isLive: false,
-            };
-          })
-        );
-        const tracks = resolved.filter((r) => r.status === "fulfilled" && r.value).map((r) => r.value);
-        if (tracks.length) return tracks;
-      } catch (_) {}
-    }
-    return [];
-  }
-
-  // --- 5. Internet Archive (MP3 completos gratuitos) ---
+  // --- 5. Internet Archive (MP3 completos gratuitos >= 60s) ---
 
   async searchArchiveMusic(query = "", limit = 16) {
     const base =
@@ -404,22 +827,24 @@ export class NyxoCatalogService {
     const fullQ = safeQ ? `${base} AND (title:(${safeQ}) OR creator:(${safeQ}))` : base;
     const json = await httpGetJson(
       ARCHIVE_SEARCH_URL,
-      { q: fullQ, "fl[]": ["identifier", "title", "creator", "subject"], "sort[]": "downloads desc", rows: 6, output: "json" },
-      6500
+      { q: fullQ, "fl[]": ["identifier", "title", "creator", "subject"], "sort[]": "downloads desc", rows: 5, output: "json" },
+      HTTP_TIMEOUT_MS
     );
     const docs = json?.response?.docs || [];
     const results = [];
     await Promise.all(
-      docs.slice(0, 5).map(async (doc) => {
+      docs.slice(0, 4).map(async (doc) => {
         const ident = doc.identifier;
         if (!ident) return;
         try {
-          const meta = await httpGetJson(`${ARCHIVE_META_URL}/${ident}`, {}, 5500);
+          const meta = await httpGetJson(`${ARCHIVE_META_URL}/${ident}`, {}, HTTP_TIMEOUT_MS);
           const files = (meta.files || []).filter(
             (f) => String(f.name || "").toLowerCase().endsWith(".mp3")
           );
           const defArtist = Array.isArray(doc.creator) ? doc.creator.join(", ") : doc.creator || "Internet Archive";
           for (const f of files.slice(0, 3)) {
+            const dur = parseDurationStr(f.length);
+            if (dur > 0 && dur < MIN_FULL_DURATION_SEC) continue;
             const fname = f.name;
             results.push({
               id: `archive:${ident}:${fname}`,
@@ -427,12 +852,14 @@ export class NyxoCatalogService {
               artist: f.artist || f.creator || defArtist,
               album: doc.title || meta.metadata?.title || ident,
               genre: Array.isArray(doc.subject) ? doc.subject[0] || "" : String(doc.subject || "").split(";")[0],
-              duration: parseDurationStr(f.length),
+              duration: dur,
               source: "archive",
               remoteId: `${ident}/${fname}`,
               streamUrl: `https://archive.org/download/${encodeURIComponent(ident)}/${encodeURIComponent(fname)}`,
               coverUrl: `https://archive.org/services/img/${encodeURIComponent(ident)}`,
               isLive: false,
+              isFullTrack: true,
+              isPreview: false,
             });
           }
         } catch (_) {}
@@ -457,7 +884,7 @@ export class NyxoCatalogService {
     let list = [];
     for (const host of RADIO_HOSTS) {
       try {
-        list = await httpGetJson(`${host}/json/stations/search`, params, 6000);
+        list = await httpGetJson(`${host}/json/stations/search`, params, HTTP_TIMEOUT_MS);
         if (Array.isArray(list)) break;
       } catch (_) {}
     }
@@ -479,59 +906,212 @@ export class NyxoCatalogService {
     return this._enrich(tracks);
   }
 
-  // --- Buscador Hibrido Unificado (Precision musical + Pistas completas) ---
+  // --- Resolucion automatica de pista completa (>60s) al reproducir / descargar ---
+
+  async resolveFullTrack(track) {
+    if (!track || track.isLive || track.hasOfflineBlob || track.source === "local") {
+      return track;
+    }
+
+    const cached = this._resolvedTrackCache.get(track.id);
+    if (cached && cached.exp > Date.now()) {
+      return { ...track, ...cached.patch, isPreview: false, isFullTrack: true };
+    }
+
+    // 1. Si ya tenemos videoId (Piped/Invidious), resolver su stream de audio directo
+    const vid = track.videoId || (String(track.id || "").startsWith("yt:") ? track.id.slice(3) : "");
+    if (vid && (!track.streamUrl || track.source === "invidious" || track.source === "piped")) {
+      const info = await this.resolveYoutubeAudioUrl(vid);
+      if (info?.url) {
+        const patch = {
+          videoId: vid,
+          streamUrl: info.url,
+          duration: Number(track.duration) >= MIN_FULL_DURATION_SEC ? track.duration : Number(info.duration || track.duration || 0),
+          source: info.source || track.source,
+          album: String(track.album || "Completa").replace(/\s*·\s*Preview 30s/i, " · Completa"),
+          isPreview: false,
+          isFullTrack: true,
+        };
+        this._resolvedTrackCache.set(track.id, { exp: Date.now() + 20 * 60 * 1000, patch });
+        return { ...track, ...patch };
+      }
+    }
+
+    // 2. Ya es pista completa directa (ej. Audius / Archive >= 60s)
+    if (
+      track.streamUrl &&
+      !track.isPreview &&
+      (Number(track.duration || 0) >= MIN_FULL_DURATION_SEC || track.source === "audius" || track.source === "archive")
+    ) {
+      return track;
+    }
+
+    // 3. Pista de metadatos (iTunes / Deezer) o preview <= 60s: buscar "artista + cancion" en Piped/Invidious/Audius
+    const primaryArtist = String(track.artist || "")
+      .replace(/\(.*?\)/g, "")
+      .split(/,|&|feat\.|ft\.| x /i)[0]
+      .trim();
+    const cleanTitle = stripTitleVariants(track.title);
+    const queries = [
+      primaryArtist && !["artista", "nyxo", "artistas"].includes(primaryArtist.toLowerCase())
+        ? `${primaryArtist} ${cleanTitle}`
+        : cleanTitle,
+    ];
+    if (cleanTitle && queries[0] !== cleanTitle) queries.push(cleanTitle);
+
+    for (const q of queries) {
+      const [invRes, pipRes, audRes] = await Promise.allSettled([
+        this.searchInvidious(q, 8),
+        this.searchPipedFast(q, 8),
+        this.searchAudius(q, "Todos", 6),
+      ]);
+
+      const candidates = [
+        ...(pipRes.status === "fulfilled" ? pipRes.value : []),
+        ...(invRes.status === "fulfilled" ? invRes.value : []),
+        ...(audRes.status === "fulfilled" ? audRes.value : []),
+      ]
+        .filter((c) => Number(c.duration || 0) >= MIN_FULL_DURATION_SEC)
+        .map((c) => ({ c, sc: scoreTrackRelevance(c, q) }))
+        .sort((a, b) => b.sc - a.sc)
+        .map((x) => x.c);
+
+      for (const cand of candidates.slice(0, 4)) {
+        let finalStreamUrl = cand.streamUrl;
+        let finalDuration = cand.duration;
+        if (!finalStreamUrl && cand.videoId) {
+          const info = await this.resolveYoutubeAudioUrl(cand.videoId);
+          finalStreamUrl = info?.url || "";
+          if (!finalDuration && info?.duration) finalDuration = info.duration;
+        }
+        if (finalStreamUrl && (finalDuration === 0 || finalDuration >= MIN_FULL_DURATION_SEC)) {
+          const patch = {
+            videoId: cand.videoId || track.videoId || "",
+            streamUrl: finalStreamUrl,
+            duration: finalDuration || track.duration,
+            source: cand.source,
+            remoteId: cand.remoteId || cand.videoId || track.remoteId,
+            coverUrl: track.coverUrl || cand.coverUrl,
+            album: track.album && !/preview/i.test(track.album) ? `${track.album} · Completa` : "Completa",
+            isPreview: false,
+            isFullTrack: true,
+          };
+          this._resolvedTrackCache.set(track.id, { exp: Date.now() + 20 * 60 * 1000, patch });
+          return { ...track, ...patch };
+        }
+      }
+    }
+
+    return null;
+  }
+
+  // --- Buscador Hibrido Unificado (Pool paralelo Piped/Invidious + Audius + Metadatos oficiales) ---
 
   async searchMix(query = "", genre = "Todos", limit = 24) {
     const clean = query.trim();
-    if (!clean) return this.searchAudius("", genre, limit);
+    if (!clean) {
+      const trending = await this.searchAudius("", genre, limit);
+      if (trending.length) return trending;
+      return this.searchDeezer("", limit);
+    }
+
     const cacheKey = `mix:${clean.toLowerCase()}:${limit}`;
     const cached = this._searchCache.get(cacheKey);
     if (cached && cached.exp > Date.now()) return this._enrich(cached.items);
 
-    const [dzRes, itRes, audRes, archRes, pipedRes] = await Promise.allSettled([
-      this.searchDeezer(clean, 10),
-      this.searchItunes(clean, 10),
-      this.searchAudius(clean, "Todos", 14),
-      this.searchArchiveMusic(clean, 8),
-      this.searchPipedFast(clean, 4),
+    const [invRes, pipRes, audRes, dzRes, itRes, archRes] = await Promise.allSettled([
+      this.searchInvidious(clean, 12),
+      this.searchPipedFast(clean, 12),
+      this.searchAudius(clean, "Todos", 10),
+      this.searchDeezer(clean, 8),
+      this.searchItunes(clean, 8),
+      this.searchArchiveMusic(clean, 5),
     ]);
 
+    const inv = invRes.status === "fulfilled" ? invRes.value : [];
+    const pip = pipRes.status === "fulfilled" ? pipRes.value : [];
+    const aud = audRes.status === "fulfilled" ? audRes.value : [];
     const dz = dzRes.status === "fulfilled" ? dzRes.value : [];
     const it = itRes.status === "fulfilled" ? itRes.value : [];
-    const aud = audRes.status === "fulfilled" ? audRes.value : [];
     const arch = archRes.status === "fulfilled" ? archRes.value : [];
-    const piped = pipedRes.status === "fulfilled" ? pipedRes.value : [];
 
-    const hasOfficialHits = dz.length > 0 || it.length > 0;
+    // Construir mapa de metadatos oficiales (titulo exacto + artista + portada) para enriquecer pistas completas
+    const officialMeta = [...dz, ...it];
+    const getArtistSig = (artist) => getQueryTokens(artist)[0] || normalizeText(artist);
+    const findMatchingOfficial = (fullTrack) => {
+      const ft = normalizeText(stripTitleVariants(fullTrack.title));
+      const faTokens = getQueryTokens(fullTrack.artist);
+      if (!ft || !faTokens.length) return null;
+      return officialMeta.find((m) => {
+        const mt = normalizeText(stripTitleVariants(m.title));
+        const maTokens = getQueryTokens(m.artist);
+        if (!mt || !maTokens.length) return false;
+        const titleMatches = ft === mt || ft.includes(mt) || mt.includes(ft);
+        if (!titleMatches) return false;
+        const artistMatches = maTokens.some((tok) => tok.length >= 3 && faTokens.includes(tok));
+        return artistMatches;
+      });
+    };
+
+    const fullPool = [...pip, ...inv, ...aud, ...arch].map((t) => {
+      const off = findMatchingOfficial(t);
+      if (off) {
+        return {
+          ...t,
+          title: off.title,
+          artist: off.artist,
+          coverUrl: off.coverUrl || t.coverUrl,
+          album: off.album ? `${off.album} · Completa` : "Completa",
+          isFullTrack: true,
+          isPreview: false,
+        };
+      }
+      return t;
+    });
+
+    const hasFullMatches = fullPool.length > 0;
+    const allCandidates = hasFullMatches ? [...fullPool, ...officialMeta] : [...officialMeta];
+
     const tokens = getQueryTokens(clean);
-
-    // Filtrar pistas de Audius/Archive con baja relevancia cuando hay resultados exactos en Deezer/iTunes
-    const rankedCandidates = [...piped, ...dz, ...it, ...aud, ...arch]
+    const rankedCandidates = allCandidates
       .map((t) => ({ track: t, score: scoreTrackRelevance(t, clean) }))
       .filter(({ track, score }) => {
-        if (!hasOfficialHits || tokens.length < 2) return true;
-        if (track.source === "deezer" || track.source === "itunes" || track.source === "piped") return score >= 20;
-        return score >= 55;
+        if (tokens.length < 2) return true;
+        if (track.isPreview) return !hasFullMatches && score >= -15;
+        return score >= 35;
       })
       .sort((a, b) => b.score - a.score);
 
-    // Deduplicar por titulo + artista normalizado (manteniendo mejor fuente)
     const merged = [];
     const seenIds = new Set();
     const seenMeta = new Map();
+
     for (const { track } of rankedCandidates) {
       if (seenIds.has(track.id)) continue;
-      const metaKey = `${normalizeText(track.title)}::${normalizeText(track.artist)}`;
+      const baseTitle = normalizeText(stripTitleVariants(track.title));
+      const leadArtist = getArtistSig(track.artist);
+      const metaKey = `${baseTitle}::${leadArtist}`;
+
       if (seenMeta.has(metaKey)) {
         const prevIdx = seenMeta.get(metaKey);
         const prev = merged[prevIdx];
-        // Reemplazar preview 30s con pista completa exacta si coincide exactamente
-        if ((prev.source === "deezer" || prev.source === "itunes") && (track.source === "piped" || track.source === "audius")) {
-          merged[prevIdx] = track;
+        if (prev.isPreview && track.isFullTrack) {
+          merged[prevIdx] = {
+            ...track,
+            title: prev.title || track.title,
+            artist: prev.artist || track.artist,
+            coverUrl: prev.coverUrl || track.coverUrl,
+          };
           seenIds.add(track.id);
         }
         continue;
       }
+
+      // Evitar dejar previews sueltos si ya hay pistas completas del mismo titulo exacto
+      if (track.isPreview && merged.some((m) => m.isFullTrack && normalizeText(stripTitleVariants(m.title)) === baseTitle)) {
+        continue;
+      }
+
       seenIds.add(track.id);
       seenMeta.set(metaKey, merged.length);
       merged.push(track);
@@ -550,7 +1130,6 @@ export class NyxoCatalogService {
     const out = [];
     const seen = new Set();
 
-    // 1. Instantaneas locales / IndexedDB offline (0 ms)
     const poolSeen = new Set();
     const localHits = [];
     const safeLocal = Array.isArray(localTracks) ? localTracks : [];
@@ -588,12 +1167,16 @@ export class NyxoCatalogService {
     let onlineItems = cached && cached.exp > Date.now() ? cached.items : null;
 
     if (!onlineItems) {
-      const [dzSug, itSug, audSug] = await Promise.allSettled([
+      const [pipSug, invSug, dzSug, itSug, audSug] = await Promise.allSettled([
+        this.searchPipedFast(clean, 4),
+        this.searchInvidious(clean, 4),
         this.searchDeezer(clean, 5),
         this.searchItunes(clean, 5),
         this.searchAudius(clean, "Todos", 4),
       ]);
       const combined = [];
+      if (pipSug.status === "fulfilled") combined.push(...pipSug.value);
+      if (invSug.status === "fulfilled") combined.push(...invSug.value);
       if (dzSug.status === "fulfilled") combined.push(...dzSug.value);
       if (itSug.status === "fulfilled") combined.push(...itSug.value);
       if (audSug.status === "fulfilled") {
@@ -604,14 +1187,15 @@ export class NyxoCatalogService {
       onlineItems = [];
       const oSeen = new Set();
       for (const t of combined) {
-        const k = `${normalizeText(t.title)}::${normalizeText(t.artist)}`;
+        const leadArt = getQueryTokens(t.artist)[0] || normalizeText(t.artist);
+        const k = `${normalizeText(stripTitleVariants(t.title))}::${leadArt}`;
         if (oSeen.has(k)) continue;
         oSeen.add(k);
         onlineItems.push({
           kind: "song",
           title: t.title,
           artist: t.artist,
-          sub: t.source === "audius" ? "Completa" : "Cancion",
+          sub: t.isFullTrack || t.duration >= MIN_FULL_DURATION_SEC ? "Completa" : "Auto ♫",
           query: `${t.title} ${t.artist}`,
           track: t,
         });
@@ -623,7 +1207,8 @@ export class NyxoCatalogService {
 
     for (const item of onlineItems || []) {
       if (out.length >= limit) break;
-      const k = `${normalizeText(item.title)}::${normalizeText(item.artist)}`;
+      const leadArt = getQueryTokens(item.artist)[0] || normalizeText(item.artist);
+      const k = `${normalizeText(stripTitleVariants(item.title))}::${leadArt}`;
       if (seen.has(k)) continue;
       seen.add(k);
       out.push(item);
