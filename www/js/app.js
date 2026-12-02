@@ -1,5 +1,14 @@
-import { NyxoDB } from "./db.js";
+import { NyxoDB, inferAudioMime } from "./db.js";
 import { NyxoCatalogService, downloadBlobWithFallback } from "./sources.js";
+
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(reader.error || new Error("No se pudo leer el audio local"));
+    reader.readAsDataURL(blob);
+  });
+}
 
 const EXPLORE_SOURCES = [
   { key: "mix", label: "Todo Online" },
@@ -72,6 +81,11 @@ class NyxoApp {
     this.queueIndex = -1;
     this.currentTrack = null;
     this.activeObjectUrl = null;
+    this.activeBlobRef = null;
+    this.blobFallbackUsed = false;
+    this.playSeq = 0;
+    this.blobWatchdog = null;
+    this.audioCtx = null;
     this.downloadingIds = new Set();
     this.isSeeking = false;
     this.autoplayFetching = false;
@@ -93,6 +107,10 @@ class NyxoApp {
     this.shuffle = (await this.db.getSetting("shuffle", "0")) === "1";
     this.repeatMode = (await this.db.getSetting("repeatMode", "off")) || "off";
     this.volume = Math.max(0, Math.min(1, Number(await this.db.getSetting("volume", "0.85")) || 0.85));
+    // Mantener <audio> sin crossOrigin="anonymous" ni MediaElementSource para evitar silencio CORS en Android WebView
+    this.audio.removeAttribute("crossorigin");
+    this.audio.defaultMuted = false;
+    this.audio.muted = false;
     this.audio.volume = this.volume;
     document.getElementById("volRange").value = String(this.volume);
 
@@ -214,7 +232,40 @@ class NyxoApp {
     });
   }
 
+  unlockAudio() {
+    // Reanudar Web Audio AudioContext de forma sincrona dentro del gesto de usuario en Android WebView
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) {
+        if (!this.audioCtx) this.audioCtx = new AC();
+        if (this.audioCtx.state === "suspended") {
+          this.audioCtx.resume().catch(() => {});
+        }
+        const buf = this.audioCtx.createBuffer(1, 1, 22050);
+        const src = this.audioCtx.createBufferSource();
+        src.buffer = buf;
+        src.connect(this.audioCtx.destination);
+        src.start(0);
+      }
+    } catch (_) {}
+    this.audio.removeAttribute("crossorigin");
+    this.audio.defaultMuted = false;
+    this.audio.muted = Boolean(this.muted);
+    this.audio.volume = this.muted ? 0 : Math.max(0.05, Number(this.volume) || 0.85);
+  }
+
   bindAudio() {
+    this.audio.addEventListener("loadedmetadata", () => {
+      if (!this.currentTrack || this.currentTrack.isLive) return;
+      const dur = Number.isFinite(this.audio.duration) && this.audio.duration > 0 ? this.audio.duration : 0;
+      if (dur > 0 && !this.currentTrack.duration) {
+        this.currentTrack.duration = dur;
+        this.db.upsertTrack({ ...this.currentTrack, duration: dur }).catch(() => {});
+        document.getElementById("durTime").textContent = fmtTime(dur);
+        document.getElementById("npDurTime").textContent = fmtTime(dur);
+      }
+    });
+
     this.audio.addEventListener("timeupdate", () => {
       if (this.isSeeking || !this.currentTrack || this.currentTrack.isLive) return;
       const cur = this.audio.currentTime || 0;
@@ -230,6 +281,18 @@ class NyxoApp {
       document.getElementById("npSeekRange").value = String(Math.min(max, cur));
     });
 
+    this.audio.addEventListener("playing", () => {
+      if (this.blobWatchdog) {
+        clearTimeout(this.blobWatchdog);
+        this.blobWatchdog = null;
+      }
+      this.updateChrome();
+      this.startSpectrum();
+      const t = this.currentTrack;
+      if (t && !t.isLive && !t.hasOfflineBlob && !this.offlineMode && t.streamUrl) {
+        this.prefetchOfflineSilent(t);
+      }
+    });
     this.audio.addEventListener("play", () => {
       this.updateChrome();
       this.startSpectrum();
@@ -244,7 +307,19 @@ class NyxoApp {
     });
     this.audio.addEventListener("error", async () => {
       this.stopSpectrum();
-      if (this.currentTrack && this.currentTrack.hasOfflineBlob) return;
+      if (this.blobWatchdog) {
+        clearTimeout(this.blobWatchdog);
+        this.blobWatchdog = null;
+      }
+      // Si Android WebView falla leyendo blob:, reintentar automaticamente con dataURL Base64
+      if (this.currentTrack && this.activeBlobRef && !this.blobFallbackUsed) {
+        await this.retryLocalBlobAsDataUrl(this.playSeq);
+        return;
+      }
+      if (this.currentTrack && this.currentTrack.hasOfflineBlob) {
+        this.showToast(`No se pudo decodificar '${this.currentTrack.title}'.`, true);
+        return;
+      }
       if (!navigator.onLine) {
         await this.fallbackOfflineLibrary();
       } else {
@@ -252,6 +327,24 @@ class NyxoApp {
         this.playNext(true);
       }
     });
+  }
+
+  async retryLocalBlobAsDataUrl(expectedSeq) {
+    if (!this.activeBlobRef || this.blobFallbackUsed || expectedSeq !== this.playSeq) return;
+    if (this.activeBlobRef.size > 24 * 1024 * 1024) {
+      this.showToast("El archivo local supera 24 MB para respaldo Base64.", true);
+      return;
+    }
+    this.blobFallbackUsed = true;
+    try {
+      const dataUrl = await blobToDataUrl(this.activeBlobRef);
+      if (expectedSeq !== this.playSeq || !dataUrl) return;
+      this.audio.src = dataUrl;
+      this.audio.load();
+      await this.audio.play();
+    } catch (err) {
+      this.showToast(`Error al reproducir audio local: ${err?.message || "formato no soportado"}`, true);
+    }
   }
 
   bindNetwork() {
@@ -725,6 +818,7 @@ class NyxoApp {
   // --- Reproduccion, Cola & Autoplay ---
 
   async playFromList(track, listTracks) {
+    this.unlockAudio();
     if (this.currentTrack && this.currentTrack.id === track.id && this.audio.src) {
       await this.togglePlayPause();
       return;
@@ -764,9 +858,19 @@ class NyxoApp {
 
   async playQueueIndex(idx) {
     if (!this.queue.length || idx < 0 || idx >= this.queue.length) return;
+    this.unlockAudio();
+    const seq = ++this.playSeq;
+    if (this.blobWatchdog) {
+      clearTimeout(this.blobWatchdog);
+      this.blobWatchdog = null;
+    }
+
     let track = this.queue[idx];
-    const saved = await this.db.getTrack(track.id);
-    const audioBlob = await this.db.getAudioBlob(track.id);
+    const [saved, audioBlob] = await Promise.all([
+      this.db.getTrack(track.id),
+      this.db.getAudioBlob(track.id),
+    ]);
+    if (seq !== this.playSeq) return;
     track = { ...track, ...(saved || {}), hasOfflineBlob: Boolean(audioBlob) };
     this.queue[idx] = track;
 
@@ -779,22 +883,30 @@ class NyxoApp {
     this.autoplayPendingPlay = false;
     this.queueIndex = idx;
     this.currentTrack = track;
-    await this.db.upsertTrack(track);
-    await this.db.recordPlay(track.id);
+    this.activeBlobRef = audioBlob || null;
+    this.blobFallbackUsed = false;
 
     if (this.activeObjectUrl) {
       URL.revokeObjectURL(this.activeObjectUrl);
       this.activeObjectUrl = null;
     }
+    this.audio.removeAttribute("crossorigin");
+    this.audio.defaultMuted = false;
+    this.audio.muted = Boolean(this.muted);
+    this.audio.volume = this.muted ? 0 : Math.max(0.05, Number(this.volume) || 0.85);
+
     if (audioBlob) {
       this.activeObjectUrl = URL.createObjectURL(audioBlob);
       this.audio.src = this.activeObjectUrl;
+      this.audio.load();
+      this.blobWatchdog = setTimeout(() => {
+        if (seq === this.playSeq && !this.blobFallbackUsed && this.audio.readyState < 2 && this.audio.currentTime === 0) {
+          this.retryLocalBlobAsDataUrl(seq);
+        }
+      }, 2000);
     } else {
       this.audio.src = track.streamUrl;
-      // Cache en segundo plano en IndexedDB si autoplay/favorita o pista ligera
-      if (!track.isLive && !this.offlineMode) {
-        this.prefetchOfflineSilent(track);
-      }
+      this.audio.load();
     }
 
     this.updateMediaSession(track);
@@ -802,7 +914,15 @@ class NyxoApp {
     if (this.currentView === "now_playing") await this.renderCurrentView();
     try {
       await this.audio.play();
-    } catch (_) {}
+    } catch (err) {
+      if (audioBlob && !this.blobFallbackUsed) {
+        await this.retryLocalBlobAsDataUrl(seq);
+      } else if (err?.name !== "AbortError") {
+        this.showToast(`Audio en espera (${err?.message || "toca ▶ para reproducir"}).`, true);
+      }
+    }
+
+    this.db.upsertTrack(track).then(() => this.db.recordPlay(track.id)).catch(() => {});
 
     if (this.autoplay && !this.offlineMode && !track.isLive && this.queue.length - idx <= 3) {
       this.fetchAutoplayMore(track);
@@ -854,6 +974,7 @@ class NyxoApp {
   }
 
   async togglePlayPause() {
+    this.unlockAudio();
     if (!this.currentTrack) {
       const favs = await this.db.listTracks({ favoritesOnly: true });
       const off = favs.length ? favs : await this.db.listTracks({ offlineOnly: true });
@@ -864,7 +985,13 @@ class NyxoApp {
     if (this.audio.paused) {
       try {
         await this.audio.play();
-      } catch (_) {}
+      } catch (err) {
+        if (this.activeBlobRef && !this.blobFallbackUsed) {
+          await this.retryLocalBlobAsDataUrl(this.playSeq);
+        } else {
+          this.showToast(`No se pudo iniciar audio: ${err?.message || "toca de nuevo"}`, true);
+        }
+      }
     } else {
       this.audio.pause();
     }
@@ -872,6 +999,7 @@ class NyxoApp {
   }
 
   async playPrevious() {
+    this.unlockAudio();
     if (this.currentTrack && !this.currentTrack.isLive && this.audio.currentTime > 3) {
       this.audio.currentTime = 0;
       return;
@@ -883,6 +1011,7 @@ class NyxoApp {
   }
 
   async playNext(autoAdvance = false) {
+    if (!autoAdvance) this.unlockAudio();
     if (!this.queue.length) return;
     if (autoAdvance && this.repeatMode === "one") {
       await this.playQueueIndex(this.queueIndex);
@@ -1002,32 +1131,49 @@ class NyxoApp {
   async importLocalFiles(fileList) {
     if (!fileList || !fileList.length) return;
     let imported = 0;
+    let skipped = 0;
     for (const file of fileList) {
-      const cleanName = file.name.replace(/\.[^.]+$/, "");
-      let title = cleanName;
-      let artist = "Archivo local";
-      if (cleanName.includes(" - ")) {
-        const [a, ...rest] = cleanName.split(" - ");
-        artist = a.trim() || artist;
-        title = rest.join(" - ").trim() || title;
+      try {
+        const cleanName = file.name.replace(/\.[^.]+$/, "");
+        let title = cleanName;
+        let artist = "Archivo local";
+        if (cleanName.includes(" - ")) {
+          const [a, ...rest] = cleanName.split(" - ");
+          artist = a.trim() || artist;
+          title = rest.join(" - ").trim() || title;
+        }
+        const safeMime = inferAudioMime(file.name, file.type);
+        const rawBuf = await file.arrayBuffer();
+        const detachedBlob = new Blob([rawBuf], { type: safeMime });
+        if (!detachedBlob.size) {
+          skipped++;
+          continue;
+        }
+        const id = `local:${file.name}:${detachedBlob.size}`;
+        const tr = {
+          id,
+          title,
+          artist,
+          album: "Importada en celular",
+          genre: "Local",
+          duration: 0,
+          source: "local",
+          isFavorite: false,
+          isOfflineSaved: true,
+          isLive: false,
+        };
+        await this.db.saveOfflineAudio(tr, detachedBlob, safeMime);
+        imported++;
+      } catch (_) {
+        skipped++;
       }
-      const id = `local:${file.name}:${file.size}`;
-      const tr = {
-        id,
-        title,
-        artist,
-        album: "Importada en celular",
-        genre: "Local",
-        duration: 0,
-        source: "local",
-        isFavorite: false,
-        isOfflineSaved: true,
-        isLive: false,
-      };
-      await this.db.saveOfflineAudio(tr, file, file.type || "audio/mpeg");
-      imported++;
     }
-    this.showToast(`${imported} cancion(es) guardadas en IndexedDB.`);
+    document.getElementById("fileImportInput").value = "";
+    if (imported > 0) {
+      this.showToast(`${imported} cancion(es) guardadas en IndexedDB.`);
+    } else {
+      this.showToast("No se pudo leer el archivo seleccionado.", true);
+    }
     await this.renderSidebar();
     await this.switchView("library");
   }

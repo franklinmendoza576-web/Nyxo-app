@@ -3,6 +3,26 @@
 const DB_NAME = "nyxo_music_db";
 const DB_VERSION = 1;
 
+const EXT_TO_MIME = {
+  mp3: "audio/mpeg",
+  m4a: "audio/mp4",
+  mp4: "audio/mp4",
+  aac: "audio/aac",
+  wav: "audio/wav",
+  ogg: "audio/ogg",
+  opus: "audio/opus",
+  flac: "audio/flac",
+  webm: "audio/webm",
+};
+
+export function inferAudioMime(nameOrUrl = "", rawMime = "") {
+  const cleanRaw = String(rawMime || "").split(";")[0].trim().toLowerCase();
+  if (cleanRaw.startsWith("audio/")) return cleanRaw;
+  const m = String(nameOrUrl || "").toLowerCase().match(/\.([a-z0-9]{2,5})(?:$|\?)/);
+  if (m && EXT_TO_MIME[m[1]]) return EXT_TO_MIME[m[1]];
+  return "audio/mpeg";
+}
+
 function _openDb() {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
@@ -161,10 +181,22 @@ export class NyxoDB {
   }
 
   async saveOfflineAudio(track, blob, mimeType = "audio/mpeg", coverBlob = null) {
+    const safeMime = inferAudioMime(track?.title || track?.streamUrl || "", mimeType || blob?.type);
+    // Leer bytes a un Blob independiente antes de abrir la transaccion IndexedDB (evita fallos Android content://)
+    let safeAudioBlob = blob;
+    if (blob && typeof blob.arrayBuffer === "function") {
+      const buf = await blob.arrayBuffer();
+      safeAudioBlob = new Blob([buf], { type: safeMime });
+    }
+    let safeCoverBlob = coverBlob;
+    if (coverBlob && typeof coverBlob.arrayBuffer === "function") {
+      const cbuf = await coverBlob.arrayBuffer();
+      safeCoverBlob = new Blob([cbuf], { type: coverBlob.type || "image/jpeg" });
+    }
     const savedAt = Date.now();
     const updated = { ...track, isOfflineSaved: true };
     return _tx(
-      coverBlob ? ["tracks", "audioBlobs", "covers"] : ["tracks", "audioBlobs"],
+      safeCoverBlob ? ["tracks", "audioBlobs", "covers"] : ["tracks", "audioBlobs"],
       "readwrite",
       async (t) => {
         const trackStore = t.objectStore("tracks");
@@ -180,14 +212,14 @@ export class NyxoDB {
         await _req(
           t.objectStore("audioBlobs").put({
             id: updated.id,
-            blob,
-            mimeType: mimeType || blob.type || "audio/mpeg",
-            byteLength: blob.size || 0,
+            blob: safeAudioBlob,
+            mimeType: safeMime,
+            byteLength: safeAudioBlob?.size || 0,
             savedAt,
           })
         );
-        if (coverBlob) {
-          await _req(t.objectStore("covers").put({ id: updated.id, blob: coverBlob, savedAt }));
+        if (safeCoverBlob) {
+          await _req(t.objectStore("covers").put({ id: updated.id, blob: safeCoverBlob, savedAt }));
         }
         return merged;
       }
@@ -197,7 +229,10 @@ export class NyxoDB {
   async getAudioBlob(id) {
     return _tx(["audioBlobs"], "readonly", async (t) => {
       const row = await _req(t.objectStore("audioBlobs").get(id));
-      return row?.blob || null;
+      if (!row?.blob) return null;
+      const mime = inferAudioMime("", row.mimeType || row.blob.type);
+      if (row.blob.type && row.blob.type.startsWith("audio/")) return row.blob;
+      return new Blob([row.blob], { type: mime });
     });
   }
 
