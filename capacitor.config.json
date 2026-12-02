@@ -1,0 +1,13 @@
+{
+  "appId": "com.nyxo.musicplayer",
+  "appName": "Nyxo",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https"
+  },
+  "plugins": {
+    "CapacitorHttp": {
+      "enabled": true
+    }
+  }
+}

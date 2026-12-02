@@ -1,0 +1,17 @@
+{
+  "name": "Nyxo",
+  "short_name": "Nyxo",
+  "description": "Reproductor musical Liquid Glass offline & online",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#050609",
+  "theme_color": "#050609",
+  "icons": [
+    {
+      "src": "./assets/nyxo_logo_glass.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

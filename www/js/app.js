@@ -1,0 +1,1239 @@
+import { NyxoDB } from "./db.js";
+import { NyxoCatalogService, downloadBlobWithFallback } from "./sources.js";
+
+const EXPLORE_SOURCES = [
+  { key: "mix", label: "Todo Online" },
+  { key: "audius", label: "Audius" },
+  { key: "archive", label: "Internet Archive" },
+  { key: "radio", label: "Radios en vivo" },
+];
+const AUDIUS_GENRES = ["Todos", "Electronic", "Hip-Hop/Rap", "Pop", "Rock", "Ambient", "Jazz", "Latin"];
+const RADIO_TAGS = ["Todas", "Lo-Fi", "Pop", "Rock", "Jazz", "Latin", "Electronic", "Chillout"];
+
+function nyxoGradientColors(count) {
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    const t = i / Math.max(1, count - 1);
+    const r = Math.round(116 * (1 - t) + 181 * t);
+    const g = Math.round(232 * (1 - t) + 164 * t);
+    const b = Math.round(245 * (1 - t) + 248 * t);
+    out.push(`rgb(${r}, ${g}, ${b})`);
+  }
+  return out;
+}
+
+function fmtTime(sec) {
+  if (!Number.isFinite(sec) || sec <= 0) return "00:00";
+  const tot = Math.floor(sec);
+  const s = tot % 60;
+  const m = Math.floor(tot / 60) % 60;
+  const h = Math.floor(tot / 3600);
+  const pad = (x) => String(x).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+function fmtBytes(bytes) {
+  if (!bytes || bytes < 1024 * 1024) return `${Math.max(0, Math.floor((bytes || 0) / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function escapeHtml(str) {
+  return String(str || "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+class NyxoApp {
+  constructor() {
+    this.db = new NyxoDB();
+    this.catalog = new NyxoCatalogService(this.db);
+    this.audio = document.getElementById("audioEl");
+
+    this.currentView = "favorites";
+    this.previousView = "favorites";
+    this.libraryFilter = "all";
+    this.exploreSource = "mix";
+    this.exploreGenre = "Todos";
+    this.onlineResults = [];
+    this.historyTracks = [];
+    this.onlineLoading = false;
+    this.onlineError = "";
+
+    this.offlineMode = false;
+    this.autoplay = true;
+    this.shuffle = false;
+    this.repeatMode = "off";
+    this.muted = false;
+    this.volume = 0.85;
+
+    this.queue = [];
+    this.queueIndex = -1;
+    this.currentTrack = null;
+    this.activeObjectUrl = null;
+    this.downloadingIds = new Set();
+    this.isSeeking = false;
+    this.autoplayFetching = false;
+    this.autoplayPendingPlay = false;
+
+    this.suggestTimer = null;
+    this.suggestSeq = 0;
+    this.suggestions = [];
+    this.suggestIdx = -1;
+    this.toastTimer = null;
+    this.coverObjectUrls = new Map();
+    this.specInterval = null;
+  }
+
+  async init() {
+    await this.db.init();
+    this.offlineMode = (await this.db.getSetting("offlineMode", !navigator.onLine ? "1" : "0")) === "1";
+    this.autoplay = (await this.db.getSetting("autoplay", "1")) === "1";
+    this.shuffle = (await this.db.getSetting("shuffle", "0")) === "1";
+    this.repeatMode = (await this.db.getSetting("repeatMode", "off")) || "off";
+    this.volume = Math.max(0, Math.min(1, Number(await this.db.getSetting("volume", "0.85")) || 0.85));
+    this.audio.volume = this.volume;
+    document.getElementById("volRange").value = String(this.volume);
+
+    this.initSpectrumBars();
+    this.bindUi();
+    this.bindAudio();
+    this.bindNetwork();
+    this.bindBackButton();
+
+    await this.renderSidebar();
+    await this.renderCurrentView();
+    this.updateChrome();
+  }
+
+  initSpectrumBars() {
+    const mini = document.getElementById("miniSpectrum");
+    const hero = document.getElementById("heroSpectrum");
+    const miniCols = nyxoGradientColors(10);
+    const heroCols = nyxoGradientColors(16);
+    mini.innerHTML = miniCols.map((c) => `<span class="spec-bar" style="background:${c}"></span>`).join("");
+    hero.innerHTML = heroCols.map((c) => `<span class="spec-bar" style="background:${c};width:5px"></span>`).join("");
+  }
+
+  bindUi() {
+    document.querySelectorAll(".nav-btn, .m-nav-btn[data-view]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const view = btn.dataset.view;
+        if (view) this.switchView(view);
+      });
+    });
+
+    document.getElementById("btnOpenNowFromLogo").addEventListener("click", () => this.switchView("now_playing"));
+    document.getElementById("miniPlayerOpenArea").addEventListener("click", () => this.switchView("now_playing"));
+    document.getElementById("btnNpBack").addEventListener("click", () => {
+      this.switchView(this.previousView && this.previousView !== "now_playing" ? this.previousView : "favorites");
+    });
+
+    document.getElementById("btnTopQueue").addEventListener("click", () => this.switchView("queue"));
+    document.getElementById("btnOfflineLock").addEventListener("click", () => this.toggleOfflineMode());
+    document.getElementById("btnWifiExplore").addEventListener("click", () => this.onWifiClick());
+
+    document.getElementById("btnPlayPause").addEventListener("click", () => this.togglePlayPause());
+    document.getElementById("btnNpPlay").addEventListener("click", () => this.togglePlayPause());
+    document.getElementById("btnPrev").addEventListener("click", () => this.playPrevious());
+    document.getElementById("btnNpPrev").addEventListener("click", () => this.playPrevious());
+    document.getElementById("btnNext").addEventListener("click", () => this.playNext(false));
+    document.getElementById("btnNpNext").addEventListener("click", () => this.playNext(false));
+    document.getElementById("btnShuffle").addEventListener("click", () => this.toggleShuffle());
+    document.getElementById("btnNpShuffle").addEventListener("click", () => this.toggleShuffle());
+    document.getElementById("btnRepeat").addEventListener("click", () => this.cycleRepeat());
+    document.getElementById("btnNpRepeat").addEventListener("click", () => this.cycleRepeat());
+    document.getElementById("btnMiniFav").addEventListener("click", () => this.toggleCurrentFav());
+    document.getElementById("btnHeroFav").addEventListener("click", () => this.toggleCurrentFav());
+    document.getElementById("btnHeroOffline").addEventListener("click", () => {
+      if (this.currentTrack) this.downloadOrVerifyOffline(this.currentTrack);
+    });
+    document.getElementById("btnHeroPlaylist").addEventListener("click", () => {
+      if (this.currentTrack) this.openAddToPlaylistModal(this.currentTrack);
+    });
+
+    document.getElementById("btnAutoplayToggle").addEventListener("click", () => this.toggleAutoplay());
+    document.getElementById("btnClearQueue").addEventListener("click", () => {
+      this.queue = [];
+      this.queueIndex = -1;
+      this.renderCurrentView();
+      this.updateChrome();
+    });
+
+    const seekEl = document.getElementById("seekRange");
+    const npSeekEl = document.getElementById("npSeekRange");
+    [seekEl, npSeekEl].forEach((el) => {
+      el.addEventListener("input", () => {
+        this.isSeeking = true;
+        const pos = Number(el.value);
+        document.getElementById("posTime").textContent = fmtTime(pos);
+        document.getElementById("npPosTime").textContent = fmtTime(pos);
+      });
+      el.addEventListener("change", () => {
+        this.isSeeking = false;
+        if (this.currentTrack && !this.currentTrack.isLive && Number.isFinite(this.audio.duration)) {
+          this.audio.currentTime = Number(el.value);
+        }
+      });
+    });
+
+    document.getElementById("volRange").addEventListener("input", (e) => {
+      this.volume = Number(e.target.value);
+      this.muted = this.volume === 0;
+      this.audio.volume = this.volume;
+      this.db.setSetting("volume", String(this.volume));
+      this.updateChrome();
+    });
+    document.getElementById("btnMute").addEventListener("click", () => {
+      this.muted = !this.muted;
+      this.audio.muted = this.muted;
+      this.updateChrome();
+    });
+
+    // Search + live suggestions
+    const searchInput = document.getElementById("searchInput");
+    const btnClear = document.getElementById("btnClearSearch");
+    searchInput.addEventListener("input", () => this.onSearchInput());
+    searchInput.addEventListener("keydown", (e) => this.onSearchKeyDown(e));
+    searchInput.addEventListener("blur", () => setTimeout(() => this.hideSuggestions(), 180));
+    btnClear.addEventListener("click", () => {
+      searchInput.value = "";
+      btnClear.classList.add("hidden");
+      this.hideSuggestions();
+      this.onSearchSubmit();
+    });
+
+    // Importacion local -> IndexedDB
+    document.getElementById("fileImportInput").addEventListener("change", (e) => this.importLocalFiles(e.target.files));
+    document.getElementById("btnNewPlaylistSide").addEventListener("click", () => this.openCreatePlaylistModal());
+    document.getElementById("btnMobileMore").addEventListener("click", () => this.openMobileMoreMenu());
+    document.getElementById("btnCloseModal").addEventListener("click", () => this.closeModal());
+    document.getElementById("modalOverlay").addEventListener("click", (e) => {
+      if (e.target.id === "modalOverlay") this.closeModal();
+    });
+  }
+
+  bindAudio() {
+    this.audio.addEventListener("timeupdate", () => {
+      if (this.isSeeking || !this.currentTrack || this.currentTrack.isLive) return;
+      const cur = this.audio.currentTime || 0;
+      const dur = Number.isFinite(this.audio.duration) && this.audio.duration > 0 ? this.audio.duration : this.currentTrack.duration || 0;
+      document.getElementById("posTime").textContent = fmtTime(cur);
+      document.getElementById("npPosTime").textContent = fmtTime(cur);
+      document.getElementById("durTime").textContent = fmtTime(dur);
+      document.getElementById("npDurTime").textContent = fmtTime(dur);
+      const max = Math.max(1, dur);
+      document.getElementById("seekRange").max = String(max);
+      document.getElementById("seekRange").value = String(Math.min(max, cur));
+      document.getElementById("npSeekRange").max = String(max);
+      document.getElementById("npSeekRange").value = String(Math.min(max, cur));
+    });
+
+    this.audio.addEventListener("play", () => {
+      this.updateChrome();
+      this.startSpectrum();
+    });
+    this.audio.addEventListener("pause", () => {
+      this.updateChrome();
+      this.stopSpectrum();
+    });
+    this.audio.addEventListener("ended", () => {
+      this.stopSpectrum();
+      this.playNext(true);
+    });
+    this.audio.addEventListener("error", async () => {
+      this.stopSpectrum();
+      if (this.currentTrack && this.currentTrack.hasOfflineBlob) return;
+      if (!navigator.onLine) {
+        await this.fallbackOfflineLibrary();
+      } else {
+        this.showToast("No se pudo cargar este audio; saltando al siguiente.", true);
+        this.playNext(true);
+      }
+    });
+  }
+
+  bindNetwork() {
+    window.addEventListener("online", () => {
+      this.showToast("Conexion restaurada.");
+      this.updateChrome();
+    });
+    window.addEventListener("offline", async () => {
+      this.offlineMode = true;
+      this.updateChrome();
+      if (this.currentTrack && !this.currentTrack.hasOfflineBlob) {
+        await this.fallbackOfflineLibrary();
+      } else {
+        this.showToast("Sin internet · Siguiendo con tu musica offline en IndexedDB.");
+      }
+    });
+  }
+
+  bindBackButton() {
+    window.Capacitor?.Plugins?.App?.addListener?.("backButton", () => {
+      if (!document.getElementById("modalOverlay").classList.contains("hidden")) {
+        this.closeModal();
+        return;
+      }
+      if (this.currentView === "now_playing") {
+        this.switchView(this.previousView || "favorites");
+      }
+    });
+  }
+
+  startSpectrum() {
+    this.stopSpectrum();
+    this.specInterval = setInterval(() => {
+      const miniBars = document.querySelectorAll("#miniSpectrum .spec-bar");
+      const heroBars = document.querySelectorAll("#heroSpectrum .spec-bar");
+      miniBars.forEach((b, i) => {
+        const h = 4 + Math.round((Math.sin(Date.now() / 130 + i * 0.8) * 0.5 + 0.5) * 18 + Math.random() * 4);
+        b.style.height = `${h}px`;
+      });
+      if (this.currentView === "now_playing") {
+        heroBars.forEach((b, i) => {
+          const h = 5 + Math.round((Math.cos(Date.now() / 140 + i * 0.65) * 0.5 + 0.5) * 20 + Math.random() * 5);
+          b.style.height = `${h}px`;
+        });
+      }
+    }, 95);
+  }
+
+  stopSpectrum() {
+    if (this.specInterval) {
+      clearInterval(this.specInterval);
+      this.specInterval = null;
+    }
+    document.querySelectorAll(".spec-bar").forEach((b) => {
+      b.style.height = "5px";
+    });
+  }
+
+  // --- Navegacion ---
+
+  async switchView(viewKey) {
+    this.hideSuggestions();
+    if (viewKey !== "now_playing") this.previousView = viewKey;
+    else if (this.currentView !== "now_playing") this.previousView = this.currentView;
+    this.currentView = viewKey;
+
+    document.querySelectorAll(".nav-btn, .m-nav-btn[data-view]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.view === viewKey);
+    });
+
+    const isNp = viewKey === "now_playing";
+    document.getElementById("listViewSection").classList.toggle("hidden", isNp);
+    document.getElementById("nowPlayingSection").classList.toggle("hidden", !isNp);
+
+    await this.renderCurrentView();
+    this.updateChrome();
+    if (viewKey === "explore" && !this.offlineMode && !this.onlineResults.length && !this.onlineLoading) {
+      this.loadOnlineCatalog(this.getSearchQuery());
+    }
+  }
+
+  getSearchQuery() {
+    return (document.getElementById("searchInput").value || "").trim();
+  }
+
+  onSearchInput() {
+    const q = this.getSearchQuery();
+    document.getElementById("btnClearSearch").classList.toggle("hidden", !q);
+    if (this.suggestTimer) clearTimeout(this.suggestTimer);
+
+    if (!q) {
+      this.suggestSeq++;
+      this.hideSuggestions();
+      if (this.currentView !== "explore") this.renderCurrentView();
+      return;
+    }
+
+    this.suggestTimer = setTimeout(() => this.fetchSuggestions(q), 140);
+    if (this.currentView !== "explore") this.renderCurrentView();
+  }
+
+  onSearchKeyDown(e) {
+    const dd = document.getElementById("suggestDropdown");
+    const open = !dd.classList.contains("hidden") && this.suggestions.length > 0;
+    if (e.key === "ArrowDown" && open) {
+      e.preventDefault();
+      this.suggestIdx = (this.suggestIdx + 1) % this.suggestions.length;
+      this.renderSuggestions();
+    } else if (e.key === "ArrowUp" && open) {
+      e.preventDefault();
+      this.suggestIdx = (this.suggestIdx - 1 + this.suggestions.length) % this.suggestions.length;
+      this.renderSuggestions();
+    } else if (e.key === "Escape") {
+      this.hideSuggestions();
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      if (open && this.suggestIdx >= 0 && this.suggestIdx < this.suggestions.length) {
+        this.activateSuggestion(this.suggestions[this.suggestIdx]);
+      } else {
+        this.hideSuggestions();
+        this.onSearchSubmit();
+      }
+    }
+  }
+
+  async fetchSuggestions(query) {
+    const seq = ++this.suggestSeq;
+    const local = await this.db.listTracks();
+    const instant = await this.catalog.getLiveSuggestions(query, local, this.historyTracks, true, 4);
+    if (seq === this.suggestSeq && instant.length) {
+      this.suggestions = instant;
+      this.suggestIdx = -1;
+      this.renderSuggestions();
+    }
+    if (this.offlineMode || query.length < 2) return;
+    const full = await this.catalog.getLiveSuggestions(query, local, this.historyTracks, false, 7);
+    if (seq !== this.suggestSeq || this.getSearchQuery() !== query) return;
+    this.suggestions = full;
+    this.suggestIdx = -1;
+    this.renderSuggestions();
+  }
+
+  renderSuggestions() {
+    const dd = document.getElementById("suggestDropdown");
+    if (!this.suggestions.length) {
+      this.hideSuggestions();
+      return;
+    }
+    dd.innerHTML = this.suggestions
+      .map((s, idx) => {
+        const isLocal = s.kind === "local";
+        const lead = isLocal ? "●" : s.kind === "song" ? "♫" : "↗";
+        const label = s.artist ? `${s.title} · ${s.artist}` : s.title;
+        return `<div class="suggest-row ${idx === this.suggestIdx ? "active" : ""}" data-sidx="${idx}">
+          <span class="suggest-lead ${isLocal ? "local" : ""}">${lead}</span>
+          <span class="suggest-text">${escapeHtml(label)}</span>
+          <span class="suggest-badge ${isLocal ? "local" : ""}">${escapeHtml(s.sub)}</span>
+        </div>`;
+      })
+      .join("");
+    dd.querySelectorAll(".suggest-row").forEach((el) => {
+      el.addEventListener("mousedown", (ev) => {
+        ev.preventDefault();
+        const item = this.suggestions[Number(el.dataset.sidx)];
+        if (item) this.activateSuggestion(item);
+      });
+    });
+    dd.classList.remove("hidden");
+  }
+
+  hideSuggestions() {
+    document.getElementById("suggestDropdown").classList.add("hidden");
+    this.suggestIdx = -1;
+  }
+
+  async activateSuggestion(item) {
+    this.hideSuggestions();
+    if (item.track && (item.kind === "local" || item.kind === "song")) {
+      document.getElementById("searchInput").value = item.track.title;
+      document.getElementById("btnClearSearch").classList.remove("hidden");
+      await this.playFromList(item.track, [item.track]);
+      return;
+    }
+    document.getElementById("searchInput").value = item.query;
+    document.getElementById("btnClearSearch").classList.remove("hidden");
+    if (!this.offlineMode) {
+      await this.switchView("explore");
+      this.loadOnlineCatalog(item.query);
+    } else {
+      await this.renderCurrentView();
+    }
+  }
+
+  async onSearchSubmit() {
+    const q = this.getSearchQuery();
+    if (this.currentView === "explore") {
+      if (!this.offlineMode) this.loadOnlineCatalog(q);
+      return;
+    }
+    await this.renderCurrentView();
+    if (q && !this.offlineMode) {
+      await this.switchView("explore");
+      this.loadOnlineCatalog(q);
+    }
+  }
+
+  async loadOnlineCatalog(query = "") {
+    if (this.offlineMode) return;
+    this.onlineLoading = true;
+    this.onlineError = "";
+    await this.renderCurrentView();
+    try {
+      let items = [];
+      if (this.exploreSource === "mix") {
+        items = await this.catalog.searchMix(query, this.exploreGenre, 24);
+      } else if (this.exploreSource === "audius") {
+        items = await this.catalog.searchAudius(query, this.exploreGenre, 25);
+      } else if (this.exploreSource === "archive") {
+        items = await this.catalog.searchArchiveMusic(query, 18);
+      } else {
+        items = await this.catalog.searchRadios(query, this.exploreGenre, 24);
+      }
+      this.onlineResults = items;
+      this.rememberTracks(items);
+    } catch (err) {
+      this.onlineError = err?.message || "No se pudo conectar al catalogo online.";
+    } finally {
+      this.onlineLoading = false;
+      if (this.currentView === "explore") await this.renderCurrentView();
+    }
+  }
+
+  rememberTracks(items) {
+    const seen = new Set(this.historyTracks.map((t) => t.id));
+    const fresh = items.filter((t) => !t.isLive && !seen.has(t.id));
+    this.historyTracks = [...fresh, ...this.historyTracks].slice(0, 80);
+  }
+
+  // --- Render Vistas ---
+
+  async renderSidebar() {
+    const pls = await this.db.listPlaylists();
+    const box = document.getElementById("sidebarPlaylists");
+    box.innerHTML = pls.length
+      ? pls
+          .map(
+            (p) =>
+              `<button class="nav-btn ${this.currentView === `playlist:${p.id}` ? "active" : ""}" data-view="playlist:${p.id}">
+                <span class="ico">♫</span><span>${escapeHtml(p.name)} (${p.trackCount})</span>
+              </button>`
+          )
+          .join("")
+      : `<div style="font-size:12px;color:var(--text-muted);padding:6px 10px">Sin playlists aun</div>`;
+
+    box.querySelectorAll("[data-view]").forEach((b) =>
+      b.addEventListener("click", () => this.switchView(b.dataset.view))
+    );
+
+    const stats = await this.db.getStats();
+    document.getElementById("libraryStats").textContent = `${stats.offlineTracks} offline · ${stats.favoriteTracks} favoritas · ${fmtBytes(
+      stats.cacheBytes
+    )}`;
+  }
+
+  async renderCurrentView() {
+    const q = this.getSearchQuery();
+    if (this.currentView === "now_playing") {
+      this.renderTrackList(document.getElementById("npQueueList"), this.queue, { onRemoveQueue: true });
+      return;
+    }
+
+    let title = "Nyxo";
+    let sub = "";
+    let tracks = [];
+    let chips = [];
+    const actions = [];
+
+    if (this.currentView === "favorites") {
+      tracks = await this.db.listTracks({ favoritesOnly: true, query: q });
+      const offCount = tracks.filter((t) => t.hasOfflineBlob).length;
+      title = "♥ Mis Favoritas";
+      sub = `${tracks.length} favoritas · ${offCount} offline en IndexedDB`;
+      actions.push({ label: "▶ Reproducir", primary: true, fn: () => this.playList(tracks) });
+      actions.push({ label: "Aleatorio", fn: () => this.playList(tracks, true) });
+    } else if (this.currentView === "library") {
+      tracks = await this.db.listTracks({ offlineOnly: true, query: q });
+      if (this.libraryFilter === "downloaded") tracks = tracks.filter((t) => t.source !== "local");
+      if (this.libraryFilter === "local") tracks = tracks.filter((t) => t.source === "local");
+      title = "Biblioteca Offline (IndexedDB)";
+      sub = `${tracks.length} pistas disponibles sin internet`;
+      actions.push({ label: "▶ Reproducir", primary: true, fn: () => this.playList(tracks) });
+      chips = [
+        { label: "Todas", active: this.libraryFilter === "all", fn: () => ((this.libraryFilter = "all"), this.renderCurrentView()) },
+        { label: "Descargadas", active: this.libraryFilter === "downloaded", fn: () => ((this.libraryFilter = "downloaded"), this.renderCurrentView()) },
+        { label: "Importadas", active: this.libraryFilter === "local", fn: () => ((this.libraryFilter = "local"), this.renderCurrentView()) },
+      ];
+    } else if (this.currentView === "explore") {
+      title = "Explorar Musica Online";
+      sub = this.offlineMode
+        ? "Modo Offline activado · toca el candado para volver a internet"
+        : this.onlineLoading
+        ? "Buscando en catalogos..."
+        : `${this.onlineResults.length} resultados listos para reproducir o guardar`;
+      tracks = this.offlineMode ? [] : this.onlineResults;
+      actions.push({ label: "Actualizar", fn: () => this.loadOnlineCatalog(q) });
+      chips = EXPLORE_SOURCES.map((s) => ({
+        label: s.label,
+        active: this.exploreSource === s.key,
+        fn: () => {
+          this.exploreSource = s.key;
+          this.exploreGenre = s.key === "radio" ? "Todas" : "Todos";
+          this.loadOnlineCatalog(this.getSearchQuery());
+        },
+      }));
+      if (this.exploreSource === "audius") {
+        AUDIUS_GENRES.forEach((g) =>
+          chips.push({
+            label: g,
+            active: this.exploreGenre === g,
+            fn: () => {
+              this.exploreGenre = g;
+              this.loadOnlineCatalog(this.getSearchQuery());
+            },
+          })
+        );
+      } else if (this.exploreSource === "radio") {
+        RADIO_TAGS.forEach((g) =>
+          chips.push({
+            label: g,
+            active: this.exploreGenre === g,
+            fn: () => {
+              this.exploreGenre = g;
+              this.loadOnlineCatalog(this.getSearchQuery());
+            },
+          })
+        );
+      }
+    } else if (this.currentView === "recent") {
+      tracks = await this.db.listRecentTracks(40);
+      title = "Recientes";
+      sub = `${tracks.length} canciones reproducidas recientemente`;
+      actions.push({ label: "▶ Reproducir", primary: true, fn: () => this.playList(tracks) });
+    } else if (this.currentView === "queue") {
+      tracks = this.queue;
+      title = "Cola de Reproduccion";
+      sub = `${tracks.length} canciones en cola`;
+      if (tracks.length) {
+        actions.push({ label: "Limpiar cola", fn: () => ((this.queue = []), (this.queueIndex = -1), this.renderCurrentView()) });
+      }
+    } else if (this.currentView.startsWith("playlist:")) {
+      const pid = Number(this.currentView.split(":")[1]);
+      const pls = await this.db.listPlaylists();
+      const pl = pls.find((p) => p.id === pid);
+      if (pl) {
+        tracks = await this.db.getPlaylistTracks(pid);
+        title = pl.name;
+        sub = `${tracks.length} canciones en playlist`;
+        actions.push({ label: "▶ Reproducir", primary: true, fn: () => this.playList(tracks) });
+        actions.push({ label: "Eliminar", fn: async () => (await this.db.deletePlaylist(pid), await this.renderSidebar(), this.switchView("favorites")) });
+      }
+    }
+
+    document.getElementById("viewTitle").textContent = title;
+    document.getElementById("viewSubtitle").textContent = sub;
+
+    const actionsEl = document.getElementById("viewHeaderActions");
+    actionsEl.innerHTML = "";
+    actions.forEach((a) => {
+      const b = document.createElement("button");
+      b.className = `pill-btn sm ${a.primary ? "primary" : ""}`;
+      b.textContent = a.label;
+      b.addEventListener("click", a.fn);
+      actionsEl.appendChild(b);
+    });
+
+    const chipsEl = document.getElementById("subChipsBar");
+    chipsEl.innerHTML = "";
+    chipsEl.classList.toggle("hidden", !chips.length);
+    chips.forEach((c) => {
+      const b = document.createElement("button");
+      b.className = `pill-btn sm ${c.active ? "active-cyan" : ""}`;
+      b.textContent = c.label;
+      b.addEventListener("click", c.fn);
+      chipsEl.appendChild(b);
+    });
+
+    const emptyBox = document.getElementById("emptyStateBox");
+    const listBox = document.getElementById("trackListContainer");
+    if (!tracks.length) {
+      listBox.innerHTML = "";
+      emptyBox.classList.remove("hidden");
+      emptyBox.innerHTML =
+        this.currentView === "explore" && this.onlineError
+          ? `<p>${escapeHtml(this.onlineError)}</p>`
+          : `<p>${
+              this.currentView === "explore" && this.onlineLoading
+                ? "Cargando catalogos musicales..."
+                : "Sin canciones aqui aun. Explora Online o importa tus MP3."
+            }</p>`;
+    } else {
+      emptyBox.classList.add("hidden");
+      this.renderTrackList(listBox, tracks, { onRemovePlaylist: this.currentView.startsWith("playlist:") });
+    }
+  }
+
+  renderTrackList(container, tracks, opts = {}) {
+    container.innerHTML = tracks
+      .map((t, idx) => {
+        const isActive = this.currentTrack && this.currentTrack.id === t.id;
+        const isPlay = isActive && !this.audio.paused;
+        const isDl = this.downloadingIds.has(t.id);
+        const statusClass = t.isLive ? "live" : t.hasOfflineBlob ? "offline" : "online";
+        const statusTxt = t.isLive ? "En vivo" : t.hasOfflineBlob ? "● Offline" : "Online";
+        const cover = this.coverObjectUrls.get(t.id) || t.coverUrl || "./assets/nyxo_logo_glass.png";
+        return `<div class="track-row ${isActive ? "active" : ""} ${t.hasOfflineBlob ? "offline-track" : ""}" data-idx="${idx}">
+          <span class="row-idx">${isActive ? (isPlay ? "❚❚" : "▶") : idx + 1}</span>
+          <img class="row-cover" src="${escapeHtml(cover)}" alt="" loading="lazy" />
+          <div class="row-meta">
+            <div class="row-title">${escapeHtml(t.title)}</div>
+            <div class="row-sub">${escapeHtml(t.artist)}${t.album ? " · " + escapeHtml(t.album) : ""}</div>
+          </div>
+          <span class="row-status ${statusClass}">${statusTxt}</span>
+          <span class="row-dur">${t.isLive ? "VIVO" : fmtTime(t.duration)}</span>
+          <div class="row-actions">
+            <button class="row-icon-btn ${t.isFavorite ? "fav-on" : ""}" data-act="fav" title="Favorita">${t.isFavorite ? "♥" : "♡"}</button>
+            ${
+              !t.isLive
+                ? `<button class="row-icon-btn ${t.hasOfflineBlob ? "saved-on" : ""}" data-act="dl" title="Guardar offline">${
+                    isDl ? "…" : t.hasOfflineBlob ? "✓" : "⬇"
+                  }</button>
+                   <button class="row-icon-btn" data-act="pl" title="Agregar a playlist">+</button>`
+                : ""
+            }
+            ${opts.onRemoveQueue || opts.onRemovePlaylist ? `<button class="row-icon-btn" data-act="rm" title="Quitar">✕</button>` : ""}
+          </div>
+        </div>`;
+      })
+      .join("");
+
+    container.querySelectorAll(".track-row").forEach((row) => {
+      const idx = Number(row.dataset.idx);
+      const track = tracks[idx];
+      row.addEventListener("click", (e) => {
+        const actBtn = e.target.closest("[data-act]");
+        if (actBtn) {
+          e.stopPropagation();
+          const act = actBtn.dataset.act;
+          if (act === "fav") this.toggleFavorite(track);
+          else if (act === "dl") this.downloadOrVerifyOffline(track);
+          else if (act === "pl") this.openAddToPlaylistModal(track);
+          else if (act === "rm") {
+            if (opts.onRemoveQueue) {
+              this.queue.splice(idx, 1);
+              this.renderCurrentView();
+              this.updateChrome();
+            } else if (this.currentView.startsWith("playlist:")) {
+              const pid = Number(this.currentView.split(":")[1]);
+              this.db.removeTrackFromPlaylist(pid, track.id).then(() => {
+                this.renderSidebar();
+                this.renderCurrentView();
+              });
+            }
+          }
+          return;
+        }
+        this.playFromList(track, tracks);
+      });
+    });
+  }
+
+  // --- Reproduccion, Cola & Autoplay ---
+
+  async playFromList(track, listTracks) {
+    if (this.currentTrack && this.currentTrack.id === track.id && this.audio.src) {
+      await this.togglePlayPause();
+      return;
+    }
+    const base = listTracks?.length ? [...listTracks] : [track];
+    let idx = base.findIndex((t) => t.id === track.id);
+    if (idx < 0) {
+      base.unshift(track);
+      idx = 0;
+    }
+    const seen = new Set(base.map((t) => t.id));
+    if (this.autoplay && !this.offlineMode) {
+      for (const c of this.historyTracks) {
+        if (base.length >= 25) break;
+        if (!c.isLive && !seen.has(c.id)) {
+          seen.add(c.id);
+          base.push(c);
+        }
+      }
+    }
+    this.queue = base;
+    await this.playQueueIndex(idx);
+    await this.switchView("now_playing");
+  }
+
+  async playList(tracks, shuffle = false) {
+    const offOnly = this.offlineMode || !navigator.onLine;
+    const pool = offOnly ? tracks.filter((t) => t.hasOfflineBlob) : [...tracks];
+    if (!pool.length) {
+      this.showToast("No hay pistas reproducibles aqui.", true);
+      return;
+    }
+    if (shuffle) this.shuffle = true;
+    const idx = shuffle ? Math.floor(Math.random() * pool.length) : 0;
+    await this.playFromList(pool[idx], pool);
+  }
+
+  async playQueueIndex(idx) {
+    if (!this.queue.length || idx < 0 || idx >= this.queue.length) return;
+    let track = this.queue[idx];
+    const saved = await this.db.getTrack(track.id);
+    const audioBlob = await this.db.getAudioBlob(track.id);
+    track = { ...track, ...(saved || {}), hasOfflineBlob: Boolean(audioBlob) };
+    this.queue[idx] = track;
+
+    const offOnly = this.offlineMode || !navigator.onLine;
+    if (offOnly && !audioBlob) {
+      this.showToast(`'${track.title}' requiere internet.`, true);
+      return;
+    }
+
+    this.autoplayPendingPlay = false;
+    this.queueIndex = idx;
+    this.currentTrack = track;
+    await this.db.upsertTrack(track);
+    await this.db.recordPlay(track.id);
+
+    if (this.activeObjectUrl) {
+      URL.revokeObjectURL(this.activeObjectUrl);
+      this.activeObjectUrl = null;
+    }
+    if (audioBlob) {
+      this.activeObjectUrl = URL.createObjectURL(audioBlob);
+      this.audio.src = this.activeObjectUrl;
+    } else {
+      this.audio.src = track.streamUrl;
+      // Cache en segundo plano en IndexedDB si autoplay/favorita o pista ligera
+      if (!track.isLive && !this.offlineMode) {
+        this.prefetchOfflineSilent(track);
+      }
+    }
+
+    this.updateMediaSession(track);
+    this.updateChrome();
+    if (this.currentView === "now_playing") await this.renderCurrentView();
+    try {
+      await this.audio.play();
+    } catch (_) {}
+
+    if (this.autoplay && !this.offlineMode && !track.isLive && this.queue.length - idx <= 3) {
+      this.fetchAutoplayMore(track);
+    }
+  }
+
+  async prefetchOfflineSilent(track) {
+    if (this.downloadingIds.has(track.id) || (await this.db.hasAudioBlob(track.id))) return;
+    try {
+      const { blob, mimeType } = await downloadBlobWithFallback(track.streamUrl, 25000);
+      if (blob.size > 8000 && blob.size < 25 * 1024 * 1024) {
+        await this.db.saveOfflineAudio(track, blob, mimeType);
+        await this.renderSidebar();
+        this.updateChrome();
+      }
+    } catch (_) {}
+  }
+
+  async fetchAutoplayMore(seedTrack) {
+    if (this.autoplayFetching || !this.autoplay || this.offlineMode || !navigator.onLine || seedTrack.isLive) return;
+    this.autoplayFetching = true;
+    try {
+      const recs = await this.catalog.getAutoplayTracks(seedTrack, 8);
+      this.rememberTracks(recs);
+      const seen = new Set(this.queue.map((t) => t.id));
+      let added = 0;
+      const firstNew = this.queue.length;
+      for (const r of recs) {
+        if (!seen.has(r.id) && this.queue.length < 40) {
+          seen.add(r.id);
+          this.queue.push(r);
+          added++;
+        }
+      }
+      if (added > 0 && this.autoplayPendingPlay) {
+        this.autoplayPendingPlay = false;
+        await this.playQueueIndex(firstNew);
+      } else if (this.autoplayPendingPlay && this.queue.length) {
+        this.autoplayPendingPlay = false;
+        await this.playQueueIndex(0);
+      }
+      if (this.currentView === "now_playing" || this.currentView === "queue") {
+        await this.renderCurrentView();
+      }
+      this.updateChrome();
+    } finally {
+      this.autoplayFetching = false;
+    }
+  }
+
+  async togglePlayPause() {
+    if (!this.currentTrack) {
+      const favs = await this.db.listTracks({ favoritesOnly: true });
+      const off = favs.length ? favs : await this.db.listTracks({ offlineOnly: true });
+      if (off.length) await this.playList(off);
+      else await this.switchView("explore");
+      return;
+    }
+    if (this.audio.paused) {
+      try {
+        await this.audio.play();
+      } catch (_) {}
+    } else {
+      this.audio.pause();
+    }
+    this.updateChrome();
+  }
+
+  async playPrevious() {
+    if (this.currentTrack && !this.currentTrack.isLive && this.audio.currentTime > 3) {
+      this.audio.currentTime = 0;
+      return;
+    }
+    if (!this.queue.length) return;
+    let prev = this.queueIndex - 1;
+    if (prev < 0) prev = this.repeatMode === "all" ? this.queue.length - 1 : 0;
+    await this.playQueueIndex(prev);
+  }
+
+  async playNext(autoAdvance = false) {
+    if (!this.queue.length) return;
+    if (autoAdvance && this.repeatMode === "one") {
+      await this.playQueueIndex(this.queueIndex);
+      return;
+    }
+    const offOnly = this.offlineMode || !navigator.onLine;
+    let candidates = this.queue.map((_, i) => i);
+    if (offOnly) candidates = candidates.filter((i) => this.queue[i].hasOfflineBlob);
+    if (!candidates.length) {
+      if (offOnly && autoAdvance && (await this.fallbackOfflineLibrary())) return;
+      this.audio.pause();
+      this.updateChrome();
+      return;
+    }
+    if (this.shuffle && candidates.length > 1) {
+      const others = candidates.filter((i) => i !== this.queueIndex);
+      await this.playQueueIndex(others[Math.floor(Math.random() * others.length)]);
+      return;
+    }
+
+    let nextIdx = this.queueIndex + 1;
+    while (nextIdx < this.queue.length && offOnly && !this.queue[nextIdx].hasOfflineBlob) nextIdx++;
+
+    if (nextIdx >= this.queue.length) {
+      if (this.repeatMode === "all" || !autoAdvance) {
+        nextIdx = candidates[0];
+      } else if (this.autoplay && !offOnly) {
+        const seed = this.currentTrack || this.queue[this.queue.length - 1];
+        const existing = new Set(this.queue.map((t) => t.id));
+        const extra = this.historyTracks.filter((t) => !t.isLive && !existing.has(t.id)).slice(0, 8);
+        if (extra.length) {
+          nextIdx = this.queue.length;
+          this.queue.push(...extra);
+        } else {
+          this.autoplayPendingPlay = true;
+          this.showToast("Autoplay · Buscando siguiente cancion...");
+          await this.fetchAutoplayMore(seed);
+          return;
+        }
+      } else if (this.autoplay && offOnly) {
+        nextIdx = candidates[0];
+      } else {
+        this.audio.pause();
+        this.updateChrome();
+        return;
+      }
+    }
+    await this.playQueueIndex(nextIdx);
+  }
+
+  async fallbackOfflineLibrary() {
+    const list = (await this.db.listTracks({ favoritesOnly: true })).filter((t) => t.hasOfflineBlob);
+    const off = list.length ? list : await this.db.listTracks({ offlineOnly: true });
+    if (!off.length) return false;
+    this.queue = off;
+    await this.playQueueIndex(0);
+    this.showToast("Sin internet · Reproduciendo musica offline de IndexedDB.");
+    return true;
+  }
+
+  // --- Favoritas, Descarga IndexedDB e Importacion ---
+
+  async toggleFavorite(track) {
+    const nextFav = !track.isFavorite;
+    await this.db.upsertTrack(track);
+    await this.db.setFavorite(track.id, nextFav);
+    track.isFavorite = nextFav;
+    if (this.currentTrack && this.currentTrack.id === track.id) this.currentTrack.isFavorite = nextFav;
+    if (nextFav && !track.isLive && !track.hasOfflineBlob && !this.offlineMode) {
+      this.downloadOrVerifyOffline(track);
+    }
+    await this.renderSidebar();
+    await this.renderCurrentView();
+    this.updateChrome();
+  }
+
+  async toggleCurrentFav() {
+    if (this.currentTrack) await this.toggleFavorite(this.currentTrack);
+  }
+
+  async downloadOrVerifyOffline(track) {
+    if (track.isLive) return;
+    if (await this.db.hasAudioBlob(track.id)) {
+      this.showToast(`'${track.title}' ya esta guardada en IndexedDB.`);
+      return;
+    }
+    if (this.offlineMode || !navigator.onLine) {
+      this.showToast("Desactiva el modo offline para descargar.", true);
+      return;
+    }
+    this.downloadingIds.add(track.id);
+    await this.renderCurrentView();
+    this.showToast(`Descargando '${track.title}' a IndexedDB...`);
+    try {
+      const { blob, mimeType } = await downloadBlobWithFallback(track.streamUrl, 45000);
+      let covBlob = null;
+      if (track.coverUrl) {
+        try {
+          covBlob = (await downloadBlobWithFallback(track.coverUrl, 12000)).blob;
+        } catch (_) {}
+      }
+      await this.db.saveOfflineAudio(track, blob, mimeType, covBlob);
+      track.hasOfflineBlob = true;
+      track.isOfflineSaved = true;
+      if (this.currentTrack && this.currentTrack.id === track.id) this.currentTrack.hasOfflineBlob = true;
+      this.showToast(`'${track.title}' guardada para escuchar sin internet.`);
+    } catch (_) {
+      this.showToast(`No se pudo descargar '${track.title}'.`, true);
+    } finally {
+      this.downloadingIds.delete(track.id);
+      await this.renderSidebar();
+      await this.renderCurrentView();
+      this.updateChrome();
+    }
+  }
+
+  async importLocalFiles(fileList) {
+    if (!fileList || !fileList.length) return;
+    let imported = 0;
+    for (const file of fileList) {
+      const cleanName = file.name.replace(/\.[^.]+$/, "");
+      let title = cleanName;
+      let artist = "Archivo local";
+      if (cleanName.includes(" - ")) {
+        const [a, ...rest] = cleanName.split(" - ");
+        artist = a.trim() || artist;
+        title = rest.join(" - ").trim() || title;
+      }
+      const id = `local:${file.name}:${file.size}`;
+      const tr = {
+        id,
+        title,
+        artist,
+        album: "Importada en celular",
+        genre: "Local",
+        duration: 0,
+        source: "local",
+        isFavorite: false,
+        isOfflineSaved: true,
+        isLive: false,
+      };
+      await this.db.saveOfflineAudio(tr, file, file.type || "audio/mpeg");
+      imported++;
+    }
+    this.showToast(`${imported} cancion(es) guardadas en IndexedDB.`);
+    await this.renderSidebar();
+    await this.switchView("library");
+  }
+
+  // --- Ajustes y Modales ---
+
+  toggleOfflineMode() {
+    this.offlineMode = !this.offlineMode;
+    this.db.setSetting("offlineMode", this.offlineMode ? "1" : "0");
+    this.showToast(this.offlineMode ? "Modo sin internet activado." : "Conectado al catalogo online.");
+    this.renderCurrentView();
+    this.updateChrome();
+  }
+
+  onWifiClick() {
+    if (this.offlineMode) {
+      this.offlineMode = false;
+      this.db.setSetting("offlineMode", "0");
+    }
+    this.switchView("explore");
+    this.loadOnlineCatalog(this.getSearchQuery());
+  }
+
+  async toggleAutoplay() {
+    this.autoplay = !this.autoplay;
+    this.db.setSetting("autoplay", this.autoplay ? "1" : "0");
+    if (this.autoplay && this.currentTrack && !this.currentTrack.isLive && !this.offlineMode) {
+      if (!this.queue.length) {
+        this.queue = [this.currentTrack];
+        this.queueIndex = 0;
+      }
+      this.fetchAutoplayMore(this.currentTrack);
+      this.showToast("Autoplay activado · Agregando canciones relacionadas.");
+    } else {
+      this.showToast(this.autoplay ? "Autoplay activado." : "Autoplay desactivado.");
+    }
+    this.updateChrome();
+  }
+
+  toggleShuffle() {
+    this.shuffle = !this.shuffle;
+    this.db.setSetting("shuffle", this.shuffle ? "1" : "0");
+    this.updateChrome();
+  }
+
+  cycleRepeat() {
+    const order = ["off", "all", "one"];
+    this.repeatMode = order[(order.indexOf(this.repeatMode) + 1) % order.length];
+    this.db.setSetting("repeatMode", this.repeatMode);
+    this.updateChrome();
+  }
+
+  openCreatePlaylistModal() {
+    this.openModal("Nueva Playlist", `<input id="newPlInput" class="modal-input" placeholder="Nombre de la playlist" /><button id="btnConfirmPl" class="pill-btn primary full">Crear Playlist</button>`);
+    document.getElementById("btnConfirmPl").addEventListener("click", async () => {
+      const val = document.getElementById("newPlInput").value.trim();
+      if (!val) return;
+      const pl = await this.db.createPlaylist(val);
+      this.closeModal();
+      await this.renderSidebar();
+      this.switchView(`playlist:${pl.id}`);
+    });
+  }
+
+  async openAddToPlaylistModal(track) {
+    const pls = await this.db.listPlaylists();
+    const listHtml = pls
+      .map((p) => `<button class="pill-btn full" data-addpl="${p.id}">+ ${escapeHtml(p.name)} (${p.trackCount})</button>`)
+      .join("");
+    this.openModal(
+      `Agregar: ${track.title}`,
+      `${listHtml || '<div style="font-size:13px;color:var(--text-secondary)">Sin playlists aun</div>'}
+       <input id="quickPlInput" class="modal-input" placeholder="O crea nueva playlist..." />
+       <button id="btnQuickPlAdd" class="pill-btn primary full">Crear y agregar</button>`
+    );
+    document.querySelectorAll("[data-addpl]").forEach((b) =>
+      b.addEventListener("click", async () => {
+        await this.db.addTrackToPlaylist(Number(b.dataset.addpl), track);
+        this.closeModal();
+        await this.renderSidebar();
+        this.showToast(`'${track.title}' agregada.`);
+      })
+    );
+    document.getElementById("btnQuickPlAdd").addEventListener("click", async () => {
+      const val = document.getElementById("quickPlInput").value.trim();
+      if (!val) return;
+      const pl = await this.db.createPlaylist(val);
+      await this.db.addTrackToPlaylist(pl.id, track);
+      this.closeModal();
+      await this.renderSidebar();
+      this.showToast(`Agregada a '${pl.name}'.`);
+    });
+  }
+
+  openMobileMoreMenu() {
+    this.openModal(
+      "Biblioteca y Playlists",
+      `<button class="pill-btn full" id="mBtnRecent">◔ Recientes</button>
+       <button class="pill-btn full" id="mBtnQueue">≡ Cola actual (${this.queue.length})</button>
+       <button class="pill-btn full" id="mBtnImport">+ Importar MP3 / Audio</button>
+       <button class="pill-btn primary full" id="mBtnNewPl">+ Nueva Playlist</button>`
+    );
+    document.getElementById("mBtnRecent").onclick = () => (this.closeModal(), this.switchView("recent"));
+    document.getElementById("mBtnQueue").onclick = () => (this.closeModal(), this.switchView("queue"));
+    document.getElementById("mBtnImport").onclick = () => (this.closeModal(), document.getElementById("fileImportInput").click());
+    document.getElementById("mBtnNewPl").onclick = () => this.openCreatePlaylistModal();
+  }
+
+  openModal(title, html) {
+    document.getElementById("modalTitle").textContent = title;
+    document.getElementById("modalBody").innerHTML = html;
+    document.getElementById("modalOverlay").classList.remove("hidden");
+  }
+
+  closeModal() {
+    document.getElementById("modalOverlay").classList.add("hidden");
+  }
+
+  showToast(msg, isErr = false) {
+    const el = document.getElementById("toastBanner");
+    el.textContent = msg;
+    el.style.color = isErr ? "var(--danger-red)" : "var(--nyxo-cyan)";
+    el.classList.remove("hidden");
+    if (this.toastTimer) clearTimeout(this.toastTimer);
+    this.toastTimer = setTimeout(() => el.classList.add("hidden"), 3400);
+  }
+
+  updateMediaSession(track) {
+    if (!("mediaSession" in navigator)) return;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: track.title,
+        artist: track.artist,
+        album: track.album || "Nyxo",
+        artwork: track.coverUrl ? [{ src: track.coverUrl, sizes: "512x512", type: "image/jpeg" }] : [],
+      });
+      navigator.mediaSession.setActionHandler("play", () => this.togglePlayPause());
+      navigator.mediaSession.setActionHandler("pause", () => this.togglePlayPause());
+      navigator.mediaSession.setActionHandler("previoustrack", () => this.playPrevious());
+      navigator.mediaSession.setActionHandler("nexttrack", () => this.playNext(false));
+    } catch (_) {}
+  }
+
+  updateChrome() {
+    const t = this.currentTrack;
+    const isPlaying = !this.audio.paused && Boolean(t);
+    const playGlyph = isPlaying ? "❚❚" : "▶";
+    document.getElementById("btnPlayPause").textContent = playGlyph;
+    document.getElementById("btnNpPlay").textContent = playGlyph;
+
+    document.getElementById("btnOfflineLock").classList.toggle("active", this.offlineMode);
+    document.getElementById("offlineDot").classList.toggle("hidden", !this.offlineMode);
+    document.getElementById("offlineDot").className = `dot ${this.offlineMode ? "dot-live" : "hidden"}`;
+
+    const wifiDot = document.getElementById("wifiDot");
+    wifiDot.className = `dot ${this.offlineMode || !navigator.onLine ? "dot-live" : "dot-online"}`;
+    document.getElementById("btnWifiExplore").classList.toggle("active", !this.offlineMode && this.currentView === "explore");
+    document.getElementById("btnTopQueue").classList.toggle("active", this.currentView === "queue");
+
+    document.getElementById("btnShuffle").classList.toggle("active", this.shuffle);
+    document.getElementById("btnNpShuffle").classList.toggle("active", this.shuffle);
+    document.getElementById("btnRepeat").classList.toggle("active", this.repeatMode !== "off");
+    document.getElementById("btnNpRepeat").classList.toggle("active", this.repeatMode !== "off");
+    document.getElementById("btnMute").textContent = this.muted || this.volume === 0 ? "🔇" : "🔊";
+
+    const autoBtn = document.getElementById("btnAutoplayToggle");
+    autoBtn.textContent = this.autoplay ? "Autoplay: ON" : "Autoplay: OFF";
+    autoBtn.classList.toggle("active-cyan", this.autoplay);
+    document.getElementById("btnClearQueue").classList.toggle("hidden", this.queue.length === 0);
+    document.getElementById("npQueueCount").textContent = `A continuacion · ${this.queue.length} canciones`;
+
+    if (t) {
+      const cov = t.coverUrl || "./assets/nyxo_logo_glass.png";
+      document.getElementById("miniCoverImg").src = cov;
+      document.getElementById("heroCoverImg").src = cov;
+      document.getElementById("miniTitle").textContent = t.title;
+      document.getElementById("miniArtist").textContent = t.artist;
+      document.getElementById("heroTitle").textContent = t.title;
+      document.getElementById("heroArtist").textContent = t.artist;
+
+      const modeText = t.isLive ? "● RADIO EN VIVO" : t.hasOfflineBlob ? "● LISTA SIN INTERNET" : "● STREAMING ONLINE";
+      const modeColor = t.isLive ? "var(--live-amber)" : t.hasOfflineBlob ? "var(--offline-green)" : "var(--nyxo-cyan)";
+      document.getElementById("miniMode").textContent = modeText;
+      document.getElementById("miniMode").style.color = modeColor;
+      document.getElementById("heroBadge").textContent = modeText;
+      document.getElementById("heroBadge").style.color = modeColor;
+
+      const favEl = document.getElementById("btnMiniFav");
+      favEl.textContent = t.isFavorite ? "♥" : "♡";
+      favEl.classList.toggle("fav-on", t.isFavorite);
+      document.getElementById("btnHeroFav").textContent = t.isFavorite ? "♥ Favorita" : "♡ Favorita";
+      document.getElementById("btnHeroOffline").textContent = t.hasOfflineBlob ? "✓ Guardada" : "⬇ Offline";
+      document.getElementById("btnHeroOffline").classList.toggle("hidden", t.isLive);
+      document.getElementById("btnHeroPlaylist").classList.toggle("hidden", t.isLive);
+    } else {
+      document.getElementById("miniCoverImg").src = "./assets/nyxo_logo_glass.png";
+      document.getElementById("heroCoverImg").src = "./assets/nyxo_logo_glass.png";
+      document.getElementById("miniTitle").textContent = "Nyxo";
+      document.getElementById("miniArtist").textContent = "Offline & Online";
+      document.getElementById("heroTitle").textContent = "Elige una cancion";
+      document.getElementById("heroArtist").textContent = "Tus favoritas o busquedas online apareceran aqui";
+    }
+  }
+}
+
+const app = new NyxoApp();
+window.addEventListener("DOMContentLoaded", () => {
+  app.init().catch((err) => console.error("Error inicializando Nyxo:", err));
+});
