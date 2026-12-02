@@ -92,21 +92,38 @@ class NyxoApp {
     this.autoplayPendingPlay = false;
 
     this.suggestTimer = null;
+    this.suggestAbortCtrl = null;
     this.suggestSeq = 0;
     this.suggestions = [];
     this.suggestIdx = -1;
     this.toastTimer = null;
     this.coverObjectUrls = new Map();
     this.specInterval = null;
+    this.fadeRaf = null;
+    this.fadeToken = 0;
+    this.prefetchTimer = null;
   }
 
   async init() {
+    const isAndroidOrCap = Boolean(
+      globalThis.Capacitor?.isNativePlatform?.() ||
+        /android|aftb|bravia|googletv|shield|smart-tv|smarttv/i.test(navigator.userAgent || "")
+    );
+    if (isAndroidOrCap) document.documentElement.classList.add("android-lite");
+
     await this.db.init();
-    this.offlineMode = (await this.db.getSetting("offlineMode", !navigator.onLine ? "1" : "0")) === "1";
-    this.autoplay = (await this.db.getSetting("autoplay", "1")) === "1";
-    this.shuffle = (await this.db.getSetting("shuffle", "0")) === "1";
-    this.repeatMode = (await this.db.getSetting("repeatMode", "off")) || "off";
-    this.volume = Math.max(0, Math.min(1, Number(await this.db.getSetting("volume", "0.85")) || 0.85));
+    const [offSet, autoSet, shufSet, repSet, volSet] = await Promise.all([
+      this.db.getSetting("offlineMode", !navigator.onLine ? "1" : "0"),
+      this.db.getSetting("autoplay", "1"),
+      this.db.getSetting("shuffle", "0"),
+      this.db.getSetting("repeatMode", "off"),
+      this.db.getSetting("volume", "0.85"),
+    ]);
+    this.offlineMode = offSet === "1";
+    this.autoplay = autoSet === "1";
+    this.shuffle = shufSet === "1";
+    this.repeatMode = repSet || "off";
+    this.volume = Math.max(0, Math.min(1, Number(volSet) || 0.85));
     // Mantener <audio> sin crossOrigin="anonymous" ni MediaElementSource para evitar silencio CORS en Android WebView
     this.audio.removeAttribute("crossorigin");
     this.audio.defaultMuted = false;
@@ -120,9 +137,11 @@ class NyxoApp {
     this.bindNetwork();
     this.bindBackButton();
 
-    await this.renderSidebar();
-    await this.renderCurrentView();
+    await Promise.all([this.renderSidebar(), this.renderCurrentView()]);
     this.updateChrome();
+    if (!this.offlineMode && navigator.onLine) {
+      setTimeout(() => this.catalog.warmUpPools(), 350);
+    }
   }
 
   initSpectrumBars() {
@@ -197,6 +216,7 @@ class NyxoApp {
     });
 
     document.getElementById("volRange").addEventListener("input", (e) => {
+      this.cancelFade();
       this.volume = Number(e.target.value);
       this.muted = this.volume === 0;
       this.audio.volume = this.volume;
@@ -204,8 +224,10 @@ class NyxoApp {
       this.updateChrome();
     });
     document.getElementById("btnMute").addEventListener("click", () => {
+      this.cancelFade();
       this.muted = !this.muted;
       this.audio.muted = this.muted;
+      if (!this.muted) this.audio.volume = Math.max(0.05, Number(this.volume) || 0.85);
       this.updateChrome();
     });
 
@@ -232,7 +254,45 @@ class NyxoApp {
     });
   }
 
-  unlockAudio() {
+  cancelFade() {
+    this.fadeToken++;
+    if (this.fadeRaf) {
+      cancelAnimationFrame(this.fadeRaf);
+      this.fadeRaf = null;
+    }
+  }
+
+  fadeVolume(targetVol, durationMs = 280) {
+    this.cancelFade();
+    const token = this.fadeToken;
+    const clampedTarget = this.muted ? 0 : Math.max(0, Math.min(1, Number(targetVol)));
+    const startVol = Math.max(0, Math.min(1, Number(this.audio.volume) || 0));
+    if (this.muted || durationMs <= 16 || Math.abs(startVol - clampedTarget) < 0.01) {
+      this.audio.volume = clampedTarget;
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      const t0 = performance.now();
+      const step = (now) => {
+        if (token !== this.fadeToken) {
+          resolve();
+          return;
+        }
+        const p = Math.min(1, (now - t0) / durationMs);
+        const eased = p * (2 - p);
+        this.audio.volume = Math.max(0, Math.min(1, startVol + (clampedTarget - startVol) * eased));
+        if (p < 1) {
+          this.fadeRaf = requestAnimationFrame(step);
+        } else {
+          this.fadeRaf = null;
+          resolve();
+        }
+      };
+      this.fadeRaf = requestAnimationFrame(step);
+    });
+  }
+
+  unlockAudio(preserveVolume = false) {
     // Reanudar Web Audio AudioContext de forma sincrona dentro del gesto de usuario en Android WebView
     try {
       const AC = window.AudioContext || window.webkitAudioContext;
@@ -251,7 +311,9 @@ class NyxoApp {
     this.audio.removeAttribute("crossorigin");
     this.audio.defaultMuted = false;
     this.audio.muted = Boolean(this.muted);
-    this.audio.volume = this.muted ? 0 : Math.max(0.05, Number(this.volume) || 0.85);
+    if (!preserveVolume) {
+      this.audio.volume = this.muted ? 0 : Math.max(0.05, Number(this.volume) || 0.85);
+    }
   }
 
   bindAudio() {
@@ -286,11 +348,21 @@ class NyxoApp {
         clearTimeout(this.blobWatchdog);
         this.blobWatchdog = null;
       }
+      if (!this.muted && !this.fadeRaf && this.audio.volume < 0.05) {
+        this.audio.volume = Math.max(0.05, Number(this.volume) || 0.85);
+      }
       this.updateChrome();
       this.startSpectrum();
       const t = this.currentTrack;
+      const playingSeq = this.playSeq;
+      if (this.prefetchTimer) clearTimeout(this.prefetchTimer);
       if (t && !t.isLive && !t.hasOfflineBlob && !this.offlineMode && t.streamUrl) {
-        this.prefetchOfflineSilent(t);
+        // Diferir cacheo offline 3s para priorizar buffering directo y pre-resolucion de la siguiente cancion
+        this.prefetchTimer = setTimeout(() => {
+          if (playingSeq === this.playSeq && !this.audio.paused && this.currentTrack?.id === t.id) {
+            this.prefetchOfflineSilent(t);
+          }
+        }, 3000);
       }
     });
     this.audio.addEventListener("play", () => {
@@ -307,6 +379,7 @@ class NyxoApp {
     });
     this.audio.addEventListener("error", async () => {
       this.stopSpectrum();
+      this.cancelFade();
       if (this.blobWatchdog) {
         clearTimeout(this.blobWatchdog);
         this.blobWatchdog = null;
@@ -322,22 +395,45 @@ class NyxoApp {
       }
       if (!navigator.onLine) {
         await this.fallbackOfflineLibrary();
-      } else if (this.currentTrack && !this.currentTrack.isLive && !this.currentTrack._retriedHost) {
-        // Invalidar instancia fallida y reintentar resolver el audio completo una vez en otro servidor
-        const failedTrack = { ...this.currentTrack, _retriedHost: true, streamUrl: "" };
-        this.catalog.invalidateStreamCache(this.currentTrack);
+      } else if (this.currentTrack && !this.currentTrack.isLive) {
         const seq = this.playSeq;
-        try {
-          const alt = await this.catalog.resolveFullTrack(failedTrack);
-          if (seq === this.playSeq && alt?.streamUrl) {
-            this.currentTrack = { ...failedTrack, ...alt, _retriedHost: true };
-            if (this.queue[this.queueIndex]?.id === failedTrack.id) this.queue[this.queueIndex] = this.currentTrack;
-            this.audio.src = this.currentTrack.streamUrl;
-            this.audio.load();
-            await this.audio.play();
-            return;
-          }
-        } catch (_) {}
+        // 1. Respaldo con descarga de blob si fallo el streaming directo progresivo
+        if (!this.currentTrack._blobBackupTried && this.currentTrack.streamUrl) {
+          const failedTrack = { ...this.currentTrack, _blobBackupTried: true };
+          this.currentTrack = failedTrack;
+          try {
+            const { blob, mimeType } = await downloadBlobWithFallback(failedTrack.streamUrl, 12000);
+            if (seq === this.playSeq && blob?.size > 4000) {
+              const safeBlob = new Blob([await blob.arrayBuffer()], { type: inferAudioMime(failedTrack.streamUrl, mimeType) });
+              this.activeBlobRef = safeBlob;
+              this.blobFallbackUsed = false;
+              if (this.activeObjectUrl) URL.revokeObjectURL(this.activeObjectUrl);
+              this.activeObjectUrl = URL.createObjectURL(safeBlob);
+              this.audio.volume = this.muted ? 0 : Math.max(0.05, Number(this.volume) || 0.85);
+              this.audio.src = this.activeObjectUrl;
+              this.audio.load();
+              await this.audio.play();
+              return;
+            }
+          } catch (_) {}
+        }
+        // 2. Invalidar instancia fallida y reintentar resolver en otro servidor o itag alternativo
+        if (!this.currentTrack._retriedHost) {
+          const failedTrack = { ...this.currentTrack, _retriedHost: true, _verifyFormats: true, streamUrl: "" };
+          this.catalog.invalidateStreamCache(this.currentTrack);
+          try {
+            const alt = await this.catalog.resolveFullTrack(failedTrack);
+            if (seq === this.playSeq && alt?.streamUrl) {
+              this.currentTrack = { ...failedTrack, ...alt, _retriedHost: true };
+              if (this.queue[this.queueIndex]?.id === failedTrack.id) this.queue[this.queueIndex] = this.currentTrack;
+              this.audio.volume = this.muted ? 0 : Math.max(0.05, Number(this.volume) || 0.85);
+              this.audio.src = this.currentTrack.streamUrl;
+              this.audio.load();
+              await this.audio.play();
+              return;
+            }
+          } catch (_) {}
+        }
         if (seq === this.playSeq) {
           this.showToast("No se pudo cargar este audio; saltando al siguiente.", true);
           this.playNext(true);
@@ -397,18 +493,19 @@ class NyxoApp {
 
   startSpectrum() {
     this.stopSpectrum();
+    const miniBars = Array.from(document.querySelectorAll("#miniSpectrum .spec-bar"));
+    const heroBars = Array.from(document.querySelectorAll("#heroSpectrum .spec-bar"));
     this.specInterval = setInterval(() => {
-      const miniBars = document.querySelectorAll("#miniSpectrum .spec-bar");
-      const heroBars = document.querySelectorAll("#heroSpectrum .spec-bar");
-      miniBars.forEach((b, i) => {
-        const h = 4 + Math.round((Math.sin(Date.now() / 130 + i * 0.8) * 0.5 + 0.5) * 18 + Math.random() * 4);
-        b.style.height = `${h}px`;
-      });
+      const now = Date.now();
+      for (let i = 0; i < miniBars.length; i++) {
+        const s = 0.18 + (Math.sin(now / 130 + i * 0.8) * 0.5 + 0.5) * 0.72 + Math.random() * 0.1;
+        miniBars[i].style.transform = `scaleY(${Math.min(1, s).toFixed(3)})`;
+      }
       if (this.currentView === "now_playing") {
-        heroBars.forEach((b, i) => {
-          const h = 5 + Math.round((Math.cos(Date.now() / 140 + i * 0.65) * 0.5 + 0.5) * 20 + Math.random() * 5);
-          b.style.height = `${h}px`;
-        });
+        for (let i = 0; i < heroBars.length; i++) {
+          const s = 0.2 + (Math.cos(now / 140 + i * 0.65) * 0.5 + 0.5) * 0.72 + Math.random() * 0.08;
+          heroBars[i].style.transform = `scaleY(${Math.min(1, s).toFixed(3)})`;
+        }
       }
     }, 95);
   }
@@ -419,7 +516,7 @@ class NyxoApp {
       this.specInterval = null;
     }
     document.querySelectorAll(".spec-bar").forEach((b) => {
-      b.style.height = "5px";
+      b.style.transform = "scaleY(0.22)";
     });
   }
 
@@ -436,8 +533,13 @@ class NyxoApp {
     });
 
     const isNp = viewKey === "now_playing";
-    document.getElementById("listViewSection").classList.toggle("hidden", isNp);
-    document.getElementById("nowPlayingSection").classList.toggle("hidden", !isNp);
+    const listSec = document.getElementById("listViewSection");
+    const npSec = document.getElementById("nowPlayingSection");
+    const targetSec = isNp ? npSec : listSec;
+    listSec.classList.toggle("hidden", isNp);
+    npSec.classList.toggle("hidden", !isNp);
+    targetSec.classList.add("view-entering");
+    requestAnimationFrame(() => targetSec.classList.remove("view-entering"));
 
     await this.renderCurrentView();
     this.updateChrome();
@@ -450,10 +552,20 @@ class NyxoApp {
     return (document.getElementById("searchInput").value || "").trim();
   }
 
+  abortSuggestions() {
+    if (this.suggestAbortCtrl) {
+      try {
+        this.suggestAbortCtrl.abort();
+      } catch (_) {}
+      this.suggestAbortCtrl = null;
+    }
+  }
+
   onSearchInput() {
     const q = this.getSearchQuery();
     document.getElementById("btnClearSearch").classList.toggle("hidden", !q);
     if (this.suggestTimer) clearTimeout(this.suggestTimer);
+    this.abortSuggestions();
 
     if (!q) {
       this.suggestSeq++;
@@ -462,7 +574,7 @@ class NyxoApp {
       return;
     }
 
-    this.suggestTimer = setTimeout(() => this.fetchSuggestions(q), 140);
+    this.suggestTimer = setTimeout(() => this.fetchSuggestions(q), 200);
     if (this.currentView !== "explore") this.renderCurrentView();
   }
 
@@ -492,6 +604,10 @@ class NyxoApp {
 
   async fetchSuggestions(query) {
     const seq = ++this.suggestSeq;
+    this.abortSuggestions();
+    const ctrl = new AbortController();
+    this.suggestAbortCtrl = ctrl;
+
     const local = await this.db.listTracks();
     const instant = await this.catalog.getLiveSuggestions(query, local, this.historyTracks, true, 4);
     if (seq === this.suggestSeq && instant.length) {
@@ -499,12 +615,18 @@ class NyxoApp {
       this.suggestIdx = -1;
       this.renderSuggestions();
     }
-    if (this.offlineMode || query.length < 2) return;
-    const full = await this.catalog.getLiveSuggestions(query, local, this.historyTracks, false, 7);
-    if (seq !== this.suggestSeq || this.getSearchQuery() !== query) return;
-    this.suggestions = full;
-    this.suggestIdx = -1;
-    this.renderSuggestions();
+    if (this.offlineMode || query.length < 2 || ctrl.signal.aborted) return;
+    try {
+      const full = await this.catalog.getLiveSuggestions(query, local, this.historyTracks, false, 7, {
+        signal: ctrl.signal,
+      });
+      if (seq !== this.suggestSeq || ctrl.signal.aborted || this.getSearchQuery() !== query) return;
+      this.suggestions = full;
+      this.suggestIdx = -1;
+      this.renderSuggestions();
+    } catch (err) {
+      if (err?.name !== "AbortError") throw err;
+    }
   }
 
   renderSuggestions() {
@@ -536,6 +658,7 @@ class NyxoApp {
   }
 
   hideSuggestions() {
+    this.abortSuggestions();
     document.getElementById("suggestDropdown").classList.add("hidden");
     this.suggestIdx = -1;
   }
@@ -589,6 +712,9 @@ class NyxoApp {
       }
       this.onlineResults = items;
       this.rememberTracks(items);
+      if (items.length && !this.offlineMode && navigator.onLine) {
+        this.catalog.preResolveTrack(items[0]);
+      }
     } catch (err) {
       this.onlineError = err?.message || "No se pudo conectar al catalogo online.";
     } finally {
@@ -878,13 +1004,19 @@ class NyxoApp {
 
   async playQueueIndex(idx) {
     if (!this.queue.length || idx < 0 || idx >= this.queue.length) return;
-    this.unlockAudio();
+    const wasPlaying = !this.audio.paused && Boolean(this.audio.src);
+    this.unlockAudio(wasPlaying);
     const seq = ++this.playSeq;
     if (this.blobWatchdog) {
       clearTimeout(this.blobWatchdog);
       this.blobWatchdog = null;
     }
+    if (this.prefetchTimer) {
+      clearTimeout(this.prefetchTimer);
+      this.prefetchTimer = null;
+    }
 
+    const fadeOutPromise = wasPlaying && !this.muted ? this.fadeVolume(0.03, 280) : Promise.resolve();
     let track = this.queue[idx];
     const [saved, audioBlob] = await Promise.all([
       this.db.getTrack(track.id),
@@ -896,6 +1028,7 @@ class NyxoApp {
 
     const offOnly = this.offlineMode || !navigator.onLine;
     if (offOnly && !audioBlob) {
+      this.cancelFade();
       this.showToast(`'${track.title}' requiere internet.`, true);
       return;
     }
@@ -913,9 +1046,12 @@ class NyxoApp {
     this.audio.removeAttribute("crossorigin");
     this.audio.defaultMuted = false;
     this.audio.muted = Boolean(this.muted);
-    this.audio.volume = this.muted ? 0 : Math.max(0.05, Number(this.volume) || 0.85);
+    const targetVol = this.muted ? 0 : Math.max(0.05, Number(this.volume) || 0.85);
 
     if (audioBlob) {
+      await fadeOutPromise;
+      if (seq !== this.playSeq) return;
+      this.audio.volume = wasPlaying && !this.muted ? 0.04 : targetVol;
       this.activeObjectUrl = URL.createObjectURL(audioBlob);
       this.audio.src = this.activeObjectUrl;
       this.audio.load();
@@ -938,9 +1074,10 @@ class NyxoApp {
         this.updateChrome();
         document.getElementById("durTime").textContent = "…";
         document.getElementById("npDurTime").textContent = "Buscando…";
-        const resolved = await this.catalog.resolveFullTrack(track);
+        const [resolved] = await Promise.all([this.catalog.resolveFullTrack(track), fadeOutPromise]);
         if (seq !== this.playSeq) return;
         if (!resolved || !resolved.streamUrl) {
+          this.cancelFade();
           this.showToast(`No se encontro pista completa (>60s) para '${track.title}'.`, true);
           if (this.queue.length > 1) this.playNext(true);
           return;
@@ -948,7 +1085,12 @@ class NyxoApp {
         track = { ...track, ...resolved, isPreview: false, isFullTrack: true };
         this.queue[idx] = track;
         this.currentTrack = track;
+      } else {
+        await fadeOutPromise;
+        if (seq !== this.playSeq) return;
       }
+      // Streaming directo progresivo en <audio> sin esperar descarga completa del blob
+      this.audio.volume = wasPlaying && !this.muted ? 0.04 : targetVol;
       this.audio.src = track.streamUrl;
       this.audio.load();
     }
@@ -958,10 +1100,16 @@ class NyxoApp {
     if (this.currentView === "now_playing") await this.renderCurrentView();
     try {
       await this.audio.play();
+      if (wasPlaying && !this.muted) {
+        this.fadeVolume(targetVol, 300);
+      } else {
+        this.audio.volume = targetVol;
+      }
     } catch (err) {
       if (audioBlob && !this.blobFallbackUsed) {
         await this.retryLocalBlobAsDataUrl(seq);
       } else if (err?.name !== "AbortError") {
+        this.audio.volume = targetVol;
         this.showToast(`Audio en espera (${err?.message || "toca ▶ para reproducir"}).`, true);
       }
     }
@@ -971,6 +1119,30 @@ class NyxoApp {
     if (this.autoplay && !this.offlineMode && !track.isLive && this.queue.length - idx <= 3) {
       this.fetchAutoplayMore(track);
     }
+    this.preResolveNextInQueue(idx, seq);
+  }
+
+  preResolveNextInQueue(currentIdx, expectedSeq) {
+    if (this.offlineMode || !navigator.onLine || !this.queue.length || this.repeatMode === "one") return;
+    let nextIdx = currentIdx + 1;
+    if (nextIdx >= this.queue.length) {
+      if (this.repeatMode === "all" && this.queue.length > 1) nextIdx = 0;
+      else return;
+    }
+    const nextTrack = this.queue[nextIdx];
+    if (!nextTrack || nextTrack.isLive || nextTrack.hasOfflineBlob || nextTrack.source === "local") return;
+    if (nextTrack.streamUrl && !nextTrack.isPreview && Number(nextTrack.duration || 0) >= 60) return;
+
+    setTimeout(async () => {
+      if (expectedSeq !== this.playSeq || this.offlineMode || !navigator.onLine) return;
+      try {
+        if (await this.db.hasAudioBlob(nextTrack.id)) return;
+        const resolved = await this.catalog.preResolveTrack(nextTrack);
+        if (resolved?.streamUrl && this.queue[nextIdx]?.id === nextTrack.id) {
+          this.queue[nextIdx] = { ...this.queue[nextIdx], ...resolved, isPreview: false, isFullTrack: true };
+        }
+      } catch (_) {}
+    }, 350);
   }
 
   async prefetchOfflineSilent(track) {
@@ -1012,12 +1184,14 @@ class NyxoApp {
         await this.renderCurrentView();
       }
       this.updateChrome();
+      this.preResolveNextInQueue(this.queueIndex, this.playSeq);
     } finally {
       this.autoplayFetching = false;
     }
   }
 
   async togglePlayPause() {
+    this.cancelFade();
     this.unlockAudio();
     if (!this.currentTrack) {
       const favs = await this.db.listTracks({ favoritesOnly: true });
@@ -1402,8 +1576,20 @@ class NyxoApp {
 
     if (t) {
       const cov = t.coverUrl || "./assets/nyxo_logo_glass.png";
-      document.getElementById("miniCoverImg").src = cov;
-      document.getElementById("heroCoverImg").src = cov;
+      const miniCovEl = document.getElementById("miniCoverImg");
+      const heroCovEl = document.getElementById("heroCoverImg");
+      if (miniCovEl.dataset.lastCov !== cov) {
+        miniCovEl.dataset.lastCov = cov;
+        heroCovEl.dataset.lastCov = cov;
+        miniCovEl.classList.add("cover-swap");
+        heroCovEl.classList.add("cover-swap");
+        miniCovEl.src = cov;
+        heroCovEl.src = cov;
+        requestAnimationFrame(() => {
+          miniCovEl.classList.remove("cover-swap");
+          heroCovEl.classList.remove("cover-swap");
+        });
+      }
       document.getElementById("miniTitle").textContent = t.title;
       document.getElementById("miniArtist").textContent = t.artist;
       document.getElementById("heroTitle").textContent = t.title;

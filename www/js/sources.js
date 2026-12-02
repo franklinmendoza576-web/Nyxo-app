@@ -4,6 +4,7 @@
 // - iTunes / Deezer solo para metadatos exactos y portadas; resolucion automatica de audio completo (>60s) al reproducir/descargar
 
 const HTTP_TIMEOUT_MS = 3500;
+const SUGGEST_TIMEOUT_MS = 1500;
 const INSTANCE_COOLDOWN_MS = 90000;
 const MIN_FULL_DURATION_SEC = 60;
 const MOBILE_UA =
@@ -284,8 +285,19 @@ function parseDurationStr(raw) {
   return 0;
 }
 
-async function httpGetJson(url, params = {}, timeoutMs = HTTP_TIMEOUT_MS, extraHeaders = {}) {
-  const safeTimeout = Math.min(Math.max(400, Number(timeoutMs) || HTTP_TIMEOUT_MS), HTTP_TIMEOUT_MS);
+function createAbortError() {
+  try {
+    return new DOMException("Aborted", "AbortError");
+  } catch (_) {
+    const err = new Error("Aborted");
+    err.name = "AbortError";
+    return err;
+  }
+}
+
+async function httpGetJson(url, params = {}, timeoutMs = HTTP_TIMEOUT_MS, extraHeaders = {}, externalSignal = null) {
+  if (externalSignal?.aborted) throw createAbortError();
+  const safeTimeout = Math.min(Math.max(300, Number(timeoutMs) || HTTP_TIMEOUT_MS), HTTP_TIMEOUT_MS);
   const u = new URL(url);
   Object.entries(params).forEach(([k, v]) => {
     if (Array.isArray(v)) {
@@ -298,6 +310,7 @@ async function httpGetJson(url, params = {}, timeoutMs = HTTP_TIMEOUT_MS, extraH
   const capHttp = globalThis.Capacitor?.Plugins?.CapacitorHttp;
   if (capHttp && globalThis.Capacitor?.isNativePlatform?.()) {
     let timer;
+    let onAbort;
     const reqPromise = capHttp
       .get({
         url: u.toString(),
@@ -309,18 +322,25 @@ async function httpGetJson(url, params = {}, timeoutMs = HTTP_TIMEOUT_MS, extraH
         if (resp.status >= 400) throw new Error(`HTTP ${resp.status}`);
         return typeof resp.data === "string" ? JSON.parse(resp.data) : resp.data;
       });
-    const timeoutPromise = new Promise((_, reject) => {
+    const guardPromise = new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error(`Timeout ${safeTimeout}ms`)), safeTimeout);
+      if (externalSignal) {
+        onAbort = () => reject(createAbortError());
+        externalSignal.addEventListener("abort", onAbort, { once: true });
+      }
     });
     try {
-      return await Promise.race([reqPromise, timeoutPromise]);
+      return await Promise.race([reqPromise, guardPromise]);
     } finally {
       clearTimeout(timer);
+      if (externalSignal && onAbort) externalSignal.removeEventListener("abort", onAbort);
     }
   }
 
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), safeTimeout);
+  const onAbort = () => ctrl.abort();
+  if (externalSignal) externalSignal.addEventListener("abort", onAbort, { once: true });
   try {
     const headers = { Accept: "application/json", ...extraHeaders };
     if (typeof globalThis.window === "undefined") {
@@ -329,8 +349,12 @@ async function httpGetJson(url, params = {}, timeoutMs = HTTP_TIMEOUT_MS, extraH
     const res = await fetch(u.toString(), { signal: ctrl.signal, headers });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return await res.json();
+  } catch (err) {
+    if (externalSignal?.aborted) throw createAbortError();
+    throw err;
   } finally {
     clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener("abort", onAbort);
   }
 }
 
@@ -375,6 +399,7 @@ export class NyxoCatalogService {
     this._suggestCache = new Map();
     this._streamUrlCache = new Map();
     this._resolvedTrackCache = new Map();
+    this._inflightResolves = new Map();
 
     this._invidiousPool = [...DEFAULT_INVIDIOUS_INSTANCES];
     this._pipedPool = [...DEFAULT_PIPED_INSTANCES];
@@ -383,6 +408,22 @@ export class NyxoCatalogService {
     this._deadInstances = new Map();
     this._poolsRefreshed = false;
     this._poolRefreshPromise = null;
+  }
+
+  warmUpPools() {
+    this._refreshPoolsInBackground();
+    if (!this._fastestInvidious) {
+      this._racePool(
+        this._invidiousPool,
+        "_fastestInvidious",
+        "nyxo_fast_invidious",
+        async (host, signal) => {
+          const stats = await httpGetJson(`${host}/api/v1/stats`, {}, 2500, {}, signal);
+          return stats?.software ? stats : null;
+        },
+        6
+      ).catch(() => {});
+    }
   }
 
   _isDead(host) {
@@ -439,22 +480,21 @@ export class NyxoCatalogService {
     });
   }
 
-  async _racePool(pool, cacheProp, storageKey, workerFn, maxParallel = 8) {
+  async _racePool(pool, cacheProp, storageKey, workerFn, maxParallel = 8, markDeadOnFail = true) {
     this._refreshPoolsInBackground();
 
     const cachedHost = this[cacheProp];
     if (cachedHost && !this._isDead(cachedHost)) {
       try {
-        const res = await workerFn(cachedHost);
+        const res = await workerFn(cachedHost, null);
         if (res != null) return { host: cachedHost, data: res };
       } catch (_) {
-        this._markDead(cachedHost);
+        if (markDeadOnFail) this._markDead(cachedHost);
       }
     }
 
     let active = pool.filter((h) => h && h !== cachedHost && !this._isDead(h));
     if (!active.length) {
-      // Si todas expiraron en cooldown reciente, reintentar pool base completo
       for (const h of pool) this._deadInstances.delete(h);
       active = pool.filter(Boolean);
     }
@@ -462,15 +502,23 @@ export class NyxoCatalogService {
     const candidates = active.slice(0, maxParallel);
     if (!candidates.length) return null;
 
+    const raceCtrl = new AbortController();
+    let settled = false;
     try {
       const winner = await Promise.any(
         candidates.map(async (host) => {
           try {
-            const data = await workerFn(host);
+            const data = await workerFn(host, raceCtrl.signal);
             if (data == null) throw new Error("Empty result");
+            if (!settled) {
+              settled = true;
+              raceCtrl.abort();
+            }
             return { host, data };
           } catch (err) {
-            this._markDead(host);
+            if (!settled && !raceCtrl.signal.aborted && markDeadOnFail) {
+              this._markDead(host);
+            }
             throw err;
           }
         })
@@ -510,8 +558,8 @@ export class NyxoCatalogService {
       this._invidiousPool,
       "_fastestInvidious",
       "nyxo_fast_invidious",
-      async (host) => {
-        const list = await httpGetJson(`${host}/api/v1/search`, { q: clean, type: "video" }, HTTP_TIMEOUT_MS);
+      async (host, signal) => {
+        const list = await httpGetJson(`${host}/api/v1/search`, { q: clean, type: "video" }, HTTP_TIMEOUT_MS, {}, signal);
         if (!Array.isArray(list) || !list.length) return null;
         return list;
       }
@@ -558,8 +606,8 @@ export class NyxoCatalogService {
       this._pipedPool,
       "_fastestPiped",
       "nyxo_fast_piped",
-      async (host) => {
-        const res = await httpGetJson(`${host}/search`, { q: clean, filter: "music_songs" }, HTTP_TIMEOUT_MS);
+      async (host, signal) => {
+        const res = await httpGetJson(`${host}/search`, { q: clean, filter: "music_songs" }, HTTP_TIMEOUT_MS, {}, signal);
         const items = Array.isArray(res) ? res : res?.items;
         if (!Array.isArray(items) || !items.length) return null;
         return items;
@@ -597,20 +645,48 @@ export class NyxoCatalogService {
 
   // --- Resolucion de stream de audio real (>60s) para un videoId via Piped o Invidious ---
 
-  async resolveYoutubeAudioUrl(videoId) {
+  async resolveYoutubeAudioUrl(videoId, opts = {}) {
     const vid = String(videoId || "").trim();
     if (!vid) return null;
 
-    const cached = this._streamUrlCache.get(vid);
-    if (cached && cached.exp > Date.now()) return cached.info;
+    if (!opts.verifyFormats) {
+      const cached = this._streamUrlCache.get(vid);
+      if (cached && cached.exp > Date.now()) return cached.info;
 
-    // 1. Intentar stream desde instancia Invidious rapida (proxy local=true audio/mp4 evita 403 por IP)
+      // Camino rapido (<1s): usar instancia Invidious cacheada (o detectar la mas rapida con /stats) y construir proxy M4A itag=140 local=true directo sin esperar 6s de scraping
+      let fastHost = this._fastestInvidious;
+      if (!fastHost || this._isDead(fastHost)) {
+        const probe = await this._racePool(
+          this._invidiousPool,
+          "_fastestInvidious",
+          "nyxo_fast_invidious",
+          async (host, signal) => {
+            const st = await httpGetJson(`${host}/api/v1/stats`, {}, 2500, {}, signal);
+            return st?.software ? host : null;
+          },
+          6
+        );
+        fastHost = probe?.host || null;
+      }
+      if (fastHost) {
+        const info = {
+          url: `${fastHost}/latest_version?id=${encodeURIComponent(vid)}&itag=140&local=true`,
+          duration: 0,
+          source: "invidious",
+          host: fastHost,
+        };
+        this._streamUrlCache.set(vid, { exp: Date.now() + 25 * 60 * 1000, info });
+        return info;
+      }
+    }
+
+    // Camino detallado / fallback: consultar /api/v1/videos (itag 140/139/251/18) o Piped /streams sin marcar host muerto por un video puntual
     const invWinner = await this._racePool(
       this._invidiousPool,
       "_fastestInvidious",
       "nyxo_fast_invidious",
-      async (host) => {
-        const video = await httpGetJson(`${host}/api/v1/videos/${encodeURIComponent(vid)}`, {}, HTTP_TIMEOUT_MS);
+      async (host, signal) => {
+        const video = await httpGetJson(`${host}/api/v1/videos/${encodeURIComponent(vid)}`, {}, HTTP_TIMEOUT_MS, {}, signal);
         const adaptive = (video?.adaptiveFormats || []).filter(
           (f) => String(f.type || "").startsWith("audio/") && f.itag
         );
@@ -639,20 +715,20 @@ export class NyxoCatalogService {
         }
         return null;
       },
-      6
+      6,
+      false
     );
     if (invWinner?.data?.url) {
       this._streamUrlCache.set(vid, { exp: Date.now() + 25 * 60 * 1000, info: invWinner.data });
       return invWinner.data;
     }
 
-    // 2. Fallback Piped /streams/{vid}
     const pipedWinner = await this._racePool(
       this._pipedPool,
       "_fastestPiped",
       "nyxo_fast_piped",
-      async (host) => {
-        const streamData = await httpGetJson(`${host}/streams/${encodeURIComponent(vid)}`, {}, HTTP_TIMEOUT_MS);
+      async (host, signal) => {
+        const streamData = await httpGetJson(`${host}/streams/${encodeURIComponent(vid)}`, {}, HTTP_TIMEOUT_MS, {}, signal);
         const audioList = (streamData?.audioStreams || []).filter((a) => a.url && Number(a.bitrate || 0) > 0);
         const dur = Number(streamData?.duration || 0);
         if (!audioList.length || (dur > 0 && dur < MIN_FULL_DURATION_SEC)) return null;
@@ -664,7 +740,8 @@ export class NyxoCatalogService {
         });
         return { url: audioList[0].url, duration: dur, source: "piped", host };
       },
-      6
+      6,
+      false
     );
     if (pipedWinner?.data?.url) {
       this._streamUrlCache.set(vid, { exp: Date.now() + 25 * 60 * 1000, info: pipedWinner.data });
@@ -687,13 +764,15 @@ export class NyxoCatalogService {
 
   // --- 3. iTunes Search API & Deezer (SOLO metadatos exactos y portadas oficiales, nunca audio final de 30s) ---
 
-  async searchItunes(query = "", limit = 10) {
+  async searchItunes(query = "", limit = 10, opts = {}) {
     const clean = query.trim();
     if (!clean) return [];
     const json = await httpGetJson(
       ITUNES_SEARCH_URL,
       { term: clean, entity: "song", media: "music", limit },
-      HTTP_TIMEOUT_MS
+      opts.timeoutMs || HTTP_TIMEOUT_MS,
+      {},
+      opts.signal || null
     );
     const out = [];
     for (const row of json?.results || []) {
@@ -723,11 +802,11 @@ export class NyxoCatalogService {
     return out;
   }
 
-  async searchDeezer(query = "", limit = 10) {
+  async searchDeezer(query = "", limit = 10, opts = {}) {
     const clean = query.trim();
     const url = clean ? `${DEEZER_BASE}/search` : `${DEEZER_BASE}/chart/0/tracks`;
     const params = clean ? { q: clean, limit } : { limit };
-    const json = await httpGetJson(url, params, HTTP_TIMEOUT_MS);
+    const json = await httpGetJson(url, params, opts.timeoutMs || HTTP_TIMEOUT_MS, {}, opts.signal || null);
     const out = [];
     for (const item of json?.data || []) {
       const title = String(item.title || "").trim();
@@ -908,6 +987,15 @@ export class NyxoCatalogService {
 
   // --- Resolucion automatica de pista completa (>60s) al reproducir / descargar ---
 
+  async preResolveTrack(track) {
+    if (!track || track.isLive || track.hasOfflineBlob || track.source === "local") return null;
+    try {
+      return await this.resolveFullTrack(track);
+    } catch (_) {
+      return null;
+    }
+  }
+
   async resolveFullTrack(track) {
     if (!track || track.isLive || track.hasOfflineBlob || track.source === "local") {
       return track;
@@ -918,10 +1006,26 @@ export class NyxoCatalogService {
       return { ...track, ...cached.patch, isPreview: false, isFullTrack: true };
     }
 
+    const existingPromise = this._inflightResolves.get(track.id);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    const job = this._resolveFullTrackImpl(track).finally(() => {
+      if (this._inflightResolves.get(track.id) === job) {
+        this._inflightResolves.delete(track.id);
+      }
+    });
+    this._inflightResolves.set(track.id, job);
+    return job;
+  }
+
+  async _resolveFullTrackImpl(track) {
+    const verifyFormats = Boolean(track._verifyFormats);
     // 1. Si ya tenemos videoId (Piped/Invidious), resolver su stream de audio directo
     const vid = track.videoId || (String(track.id || "").startsWith("yt:") ? track.id.slice(3) : "");
     if (vid && (!track.streamUrl || track.source === "invidious" || track.source === "piped")) {
-      const info = await this.resolveYoutubeAudioUrl(vid);
+      const info = await this.resolveYoutubeAudioUrl(vid, { verifyFormats });
       if (info?.url) {
         const patch = {
           videoId: vid,
@@ -946,7 +1050,7 @@ export class NyxoCatalogService {
       return track;
     }
 
-    // 3. Pista de metadatos (iTunes / Deezer) o preview <= 60s: buscar "artista + cancion" en Piped/Invidious/Audius
+    // 3. Pista de metadatos (iTunes / Deezer) o preview <= 60s: buscar "artista + cancion" priorizando la primera fuente rapida
     const primaryArtist = String(track.artist || "")
       .replace(/\(.*?\)/g, "")
       .split(/,|&|feat\.|ft\.| x /i)[0]
@@ -959,24 +1063,13 @@ export class NyxoCatalogService {
     ];
     if (cleanTitle && queries[0] !== cleanTitle) queries.push(cleanTitle);
 
-    for (const q of queries) {
-      const [invRes, pipRes, audRes] = await Promise.allSettled([
-        this.searchInvidious(q, 8),
-        this.searchPipedFast(q, 8),
-        this.searchAudius(q, "Todos", 6),
-      ]);
-
-      const candidates = [
-        ...(pipRes.status === "fulfilled" ? pipRes.value : []),
-        ...(invRes.status === "fulfilled" ? invRes.value : []),
-        ...(audRes.status === "fulfilled" ? audRes.value : []),
-      ]
+    const resolveBatch = async (list, q) => {
+      const valid = (list || [])
         .filter((c) => Number(c.duration || 0) >= MIN_FULL_DURATION_SEC)
         .map((c) => ({ c, sc: scoreTrackRelevance(c, q) }))
         .sort((a, b) => b.sc - a.sc)
         .map((x) => x.c);
-
-      for (const cand of candidates.slice(0, 4)) {
+      for (const cand of valid.slice(0, 3)) {
         let finalStreamUrl = cand.streamUrl;
         let finalDuration = cand.duration;
         if (!finalStreamUrl && cand.videoId) {
@@ -1000,6 +1093,18 @@ export class NyxoCatalogService {
           return { ...track, ...patch };
         }
       }
+      throw new Error("No resolved full stream");
+    };
+
+    for (const q of queries) {
+      try {
+        // Carrera paralela: resuelve en cuanto la primera fuente (Piped, Invidious o Audius) obtenga stream completo > 60s
+        return await Promise.any([
+          this.searchPipedFast(q, 6).then((list) => resolveBatch(list, q)),
+          this.searchInvidious(q, 6).then((list) => resolveBatch(list, q)),
+          this.searchAudius(q, "Todos", 6).then((list) => resolveBatch(list, q)),
+        ]);
+      } catch (_) {}
     }
 
     return null;
@@ -1122,7 +1227,10 @@ export class NyxoCatalogService {
     return this._enrich(merged);
   }
 
-  async getLiveSuggestions(query, localTracks = [], historyTracks = [], offlineMode = false, limit = 7) {
+  async getLiveSuggestions(query, localTracks = [], historyTracks = [], offlineMode = false, limit = 7, opts = {}) {
+    const signal = opts?.signal || null;
+    if (signal?.aborted) throw createAbortError();
+
     const clean = (query || "").trim();
     if (!clean) return [];
     const qLow = normalizeText(clean);
@@ -1167,20 +1275,20 @@ export class NyxoCatalogService {
     let onlineItems = cached && cached.exp > Date.now() ? cached.items : null;
 
     if (!onlineItems) {
-      const [pipSug, invSug, dzSug, itSug, audSug] = await Promise.allSettled([
-        this.searchPipedFast(clean, 4),
-        this.searchInvidious(clean, 4),
-        this.searchDeezer(clean, 5),
-        this.searchItunes(clean, 5),
-        this.searchAudius(clean, "Todos", 4),
-      ]);
-      const combined = [];
-      if (pipSug.status === "fulfilled") combined.push(...pipSug.value);
-      if (invSug.status === "fulfilled") combined.push(...invSug.value);
-      if (dzSug.status === "fulfilled") combined.push(...dzSug.value);
-      if (itSug.status === "fulfilled") combined.push(...itSug.value);
-      if (audSug.status === "fulfilled") {
-        combined.push(...audSug.value.filter((t) => scoreTrackRelevance(t, clean) >= 40));
+      let combined = [];
+      try {
+        // Fuente ligera (iTunes / Deezer) con timeout maximo 1.5s y AbortController, sin bloquearse en servidores de streaming
+        const raceMeta = (fn) =>
+          fn().then((list) => {
+            if (!Array.isArray(list) || !list.length) throw new Error("Empty metadata");
+            return list;
+          });
+        combined = await Promise.any([
+          raceMeta(() => this.searchItunes(clean, 6, { timeoutMs: SUGGEST_TIMEOUT_MS, signal })),
+          raceMeta(() => this.searchDeezer(clean, 6, { timeoutMs: SUGGEST_TIMEOUT_MS, signal })),
+        ]);
+      } catch (err) {
+        if (signal?.aborted) throw createAbortError();
       }
 
       combined.sort((a, b) => scoreTrackRelevance(b, clean) - scoreTrackRelevance(a, clean));
@@ -1201,7 +1309,7 @@ export class NyxoCatalogService {
         });
       }
       if (onlineItems.length) {
-        this._suggestCache.set(qLow, { exp: Date.now() + 120000, items: onlineItems });
+        this._suggestCache.set(qLow, { exp: Date.now() + 180000, items: onlineItems });
       }
     }
 
