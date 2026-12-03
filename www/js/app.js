@@ -102,6 +102,10 @@ class NyxoApp {
     this.fadeRaf = null;
     this.fadeToken = 0;
     this.prefetchTimer = null;
+    this.notifRequested = false;
+    this._lastNativePosSync = 0;
+    this._lastNativeStateKey = "";
+    this.coverDataUrls = new Map();
   }
 
   async init() {
@@ -136,9 +140,11 @@ class NyxoApp {
     this.bindAudio();
     this.bindNetwork();
     this.bindBackButton();
+    this.bindNativeMediaControls();
 
     await Promise.all([this.renderSidebar(), this.renderCurrentView()]);
     this.updateChrome();
+    this.ensureNotificationPermission();
     if (!this.offlineMode && navigator.onLine) {
       setTimeout(() => this.catalog.warmUpPools(), 350);
     }
@@ -211,6 +217,7 @@ class NyxoApp {
         this.isSeeking = false;
         if (this.currentTrack && !this.currentTrack.isLive && Number.isFinite(this.audio.duration)) {
           this.audio.currentTime = Number(el.value);
+          this.syncNativePosition(true);
         }
       });
     });
@@ -267,15 +274,36 @@ class NyxoApp {
     const token = this.fadeToken;
     const clampedTarget = this.muted ? 0 : Math.max(0, Math.min(1, Number(targetVol)));
     const startVol = Math.max(0, Math.min(1, Number(this.audio.volume) || 0));
-    if (this.muted || durationMs <= 16 || Math.abs(startVol - clampedTarget) < 0.01) {
+    if (
+      this.muted ||
+      document.hidden ||
+      durationMs <= 16 ||
+      Math.abs(startVol - clampedTarget) < 0.01
+    ) {
       this.audio.volume = clampedTarget;
       return Promise.resolve();
     }
     return new Promise((resolve) => {
       const t0 = performance.now();
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(safetyTimer);
+        if (this.fadeRaf) {
+          cancelAnimationFrame(this.fadeRaf);
+          this.fadeRaf = null;
+        }
+        if (token === this.fadeToken) {
+          this.audio.volume = clampedTarget;
+        }
+        resolve();
+      };
+      // Respaldo si WebView congela requestAnimationFrame al apagar pantalla
+      const safetyTimer = setTimeout(finish, durationMs + 70);
       const step = (now) => {
-        if (token !== this.fadeToken) {
-          resolve();
+        if (token !== this.fadeToken || done) {
+          finish();
           return;
         }
         const p = Math.min(1, (now - t0) / durationMs);
@@ -284,8 +312,7 @@ class NyxoApp {
         if (p < 1) {
           this.fadeRaf = requestAnimationFrame(step);
         } else {
-          this.fadeRaf = null;
-          resolve();
+          finish();
         }
       };
       this.fadeRaf = requestAnimationFrame(step);
@@ -326,6 +353,11 @@ class NyxoApp {
         document.getElementById("durTime").textContent = fmtTime(dur);
         document.getElementById("npDurTime").textContent = fmtTime(dur);
       }
+      this.syncNativePlaybackState();
+    });
+
+    this.audio.addEventListener("seeked", () => {
+      this.syncNativePosition(true);
     });
 
     this.audio.addEventListener("timeupdate", () => {
@@ -341,6 +373,7 @@ class NyxoApp {
       document.getElementById("seekRange").value = String(Math.min(max, cur));
       document.getElementById("npSeekRange").max = String(max);
       document.getElementById("npSeekRange").value = String(Math.min(max, cur));
+      this.syncNativePosition(false);
     });
 
     this.audio.addEventListener("playing", () => {
@@ -352,6 +385,7 @@ class NyxoApp {
         this.audio.volume = Math.max(0.05, Number(this.volume) || 0.85);
       }
       this.updateChrome();
+      this.syncNativePlaybackState(true);
       this.startSpectrum();
       const t = this.currentTrack;
       const playingSeq = this.playSeq;
@@ -367,10 +401,12 @@ class NyxoApp {
     });
     this.audio.addEventListener("play", () => {
       this.updateChrome();
+      this.syncNativePlaybackState(true);
       this.startSpectrum();
     });
     this.audio.addEventListener("pause", () => {
       this.updateChrome();
+      this.syncNativePlaybackState(false);
       this.stopSpectrum();
     });
     this.audio.addEventListener("ended", () => {
@@ -535,6 +571,8 @@ class NyxoApp {
     const isNp = viewKey === "now_playing";
     const listSec = document.getElementById("listViewSection");
     const npSec = document.getElementById("nowPlayingSection");
+    const shell = document.getElementById("appShell");
+    if (shell) shell.classList.toggle("is-now-playing", isNp);
     const targetSec = isNp ? npSec : listSec;
     listSec.classList.toggle("hidden", isNp);
     npSec.classList.toggle("hidden", !isNp);
@@ -1530,7 +1568,144 @@ class NyxoApp {
     this.toastTimer = setTimeout(() => el.classList.add("hidden"), 3400);
   }
 
+  async ensureNotificationPermission() {
+    if (this.notifRequested) return;
+    const media = globalThis.Capacitor?.Plugins?.NyxoMedia;
+    if (!media || !globalThis.Capacitor?.isNativePlatform?.()) return;
+    this.notifRequested = true;
+    try {
+      await media.requestNotificationPermission();
+    } catch (_) {}
+  }
+
+  bindNativeMediaControls() {
+    const media = globalThis.Capacitor?.Plugins?.NyxoMedia;
+    if (!media || !globalThis.Capacitor?.isNativePlatform?.()) return;
+    const addListener =
+      typeof media.addListener === "function"
+        ? media.addListener.bind(media)
+        : (evt, cb) => globalThis.Capacitor?.addListener?.("NyxoMedia", evt, cb);
+    if (!addListener) return;
+
+    addListener("mediaAction", async (ev) => {
+      const action = ev?.action;
+      if (!action) return;
+      if (action === "play") {
+        this.cancelFade();
+        this.unlockAudio();
+        if (this.currentTrack && this.audio.paused) {
+          try {
+            await this.audio.play();
+          } catch (_) {}
+        } else if (!this.currentTrack) {
+          await this.togglePlayPause();
+        }
+        this.syncNativePlaybackState(true);
+      } else if (action === "pause") {
+        this.cancelFade();
+        if (!this.audio.paused) this.audio.pause();
+        this.syncNativePlaybackState(false);
+      } else if (action === "next") {
+        await this.playNext(false);
+      } else if (action === "previous") {
+        await this.playPrevious();
+      } else if (action === "seek" && Number.isFinite(Number(ev.position))) {
+        if (this.currentTrack && !this.currentTrack.isLive && Number.isFinite(this.audio.duration)) {
+          this.audio.currentTime = Math.max(0, Math.min(this.audio.duration, Number(ev.position)));
+          this.syncNativePosition(true);
+        }
+      } else if (action === "duck") {
+        this.cancelFade();
+        if (!this.muted) {
+          const baseVol = Math.max(0.05, Number(this.volume) || 0.85);
+          this.audio.volume = ev.isDucking ? Math.min(baseVol, 0.22) : baseVol;
+        }
+      }
+    });
+  }
+
+  async resolveNativeArtworkUrl(track) {
+    if (!track) return "";
+    if (track.coverUrl && !String(track.coverUrl).startsWith("blob:") && !String(track.coverUrl).startsWith("./")) {
+      return track.coverUrl;
+    }
+    if (this.coverDataUrls.has(track.id)) {
+      return this.coverDataUrls.get(track.id);
+    }
+    if (track.hasOfflineBlob) {
+      try {
+        const covBlob = await this.db.getCoverBlob(track.id);
+        if (covBlob && covBlob.size > 0 && covBlob.size <= 512 * 1024) {
+          const dUrl = await blobToDataUrl(covBlob);
+          if (this.coverDataUrls.size > 20) this.coverDataUrls.clear();
+          this.coverDataUrls.set(track.id, dUrl);
+          return dUrl;
+        }
+      } catch (_) {}
+    }
+    return "";
+  }
+
+  async syncNativePlaybackState(forcePlay = null) {
+    const media = globalThis.Capacitor?.Plugins?.NyxoMedia;
+    if (!media || !globalThis.Capacitor?.isNativePlatform?.()) return;
+    const t = this.currentTrack;
+    const isPlaying = forcePlay !== null ? Boolean(forcePlay) : !this.audio.paused && Boolean(t);
+    const dur = t?.isLive
+      ? 0
+      : Number.isFinite(this.audio.duration) && this.audio.duration > 0
+      ? this.audio.duration
+      : Number(t?.duration || 0);
+    const pos = Number.isFinite(this.audio.currentTime) ? this.audio.currentTime : 0;
+    const artUrl = await this.resolveNativeArtworkUrl(t);
+    const stateKey = `${t?.id || "none"}|${isPlaying}|${Math.round(dur)}|${artUrl}`;
+    if (stateKey === this._lastNativeStateKey && !isPlaying) return;
+    this._lastNativeStateKey = stateKey;
+    try {
+      await media.updatePlaybackState({
+        title: t?.title || "Nyxo",
+        artist: t?.artist || "Offline & Online",
+        album: t?.album || "Nyxo",
+        artworkUrl: artUrl,
+        duration: dur,
+        position: pos,
+        isPlaying,
+        isLive: Boolean(t?.isLive),
+        hasTrack: Boolean(t),
+      });
+      this._lastNativePosSync = Date.now();
+    } catch (_) {}
+  }
+
+  syncNativePosition(force = false) {
+    const media = globalThis.Capacitor?.Plugins?.NyxoMedia;
+    if (!media || !globalThis.Capacitor?.isNativePlatform?.() || !this.currentTrack) return;
+    const now = Date.now();
+    if (!force && now - this._lastNativePosSync < 4000) return;
+    this._lastNativePosSync = now;
+    const dur = this.currentTrack.isLive
+      ? 0
+      : Number.isFinite(this.audio.duration) && this.audio.duration > 0
+      ? this.audio.duration
+      : Number(this.currentTrack.duration || 0);
+    const pos = Number.isFinite(this.audio.currentTime) ? this.audio.currentTime : 0;
+    media
+      .updatePosition({
+        position: pos,
+        duration: dur,
+        isPlaying: !this.audio.paused,
+      })
+      .catch(() => {});
+  }
+
   updateMediaSession(track) {
+    const hasNative = Boolean(
+      globalThis.Capacitor?.Plugins?.NyxoMedia && globalThis.Capacitor?.isNativePlatform?.()
+    );
+    if (hasNative) {
+      this.syncNativePlaybackState();
+      return;
+    }
     if (!("mediaSession" in navigator)) return;
     try {
       navigator.mediaSession.metadata = new MediaMetadata({
