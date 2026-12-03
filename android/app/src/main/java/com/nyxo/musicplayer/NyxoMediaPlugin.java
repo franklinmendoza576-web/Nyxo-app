@@ -105,6 +105,7 @@ public class NyxoMediaPlugin extends Plugin {
     @PluginMethod
     public void updatePlaybackState(PluginCall call) {
         NyxoMediaService.PlaybackSnapshot snap = new NyxoMediaService.PlaybackSnapshot();
+        snap.mediaId = call.getString("mediaId", "");
         snap.title = call.getString("title", "Nyxo");
         snap.artist = call.getString("artist", "Offline & Online");
         snap.album = call.getString("album", "Nyxo");
@@ -129,13 +130,14 @@ public class NyxoMediaPlugin extends Plugin {
 
     @PluginMethod
     public void updatePosition(PluginCall call) {
+        String mediaId = call.getString("mediaId", "");
         double position = call.getDouble("position", 0.0);
         double duration = call.getDouble("duration", 0.0);
         boolean isPlaying = Boolean.TRUE.equals(call.getBoolean("isPlaying", false));
 
         NyxoMediaService service = NyxoMediaService.getInstance();
         if (service != null) {
-            service.updatePositionFromPlugin(position, duration, isPlaying);
+            service.updatePositionFromPlugin(mediaId, position, duration, isPlaying);
         }
         JSObject ret = new JSObject();
         ret.put("ok", true);
