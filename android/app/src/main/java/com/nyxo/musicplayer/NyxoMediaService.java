@@ -24,6 +24,7 @@ import android.support.v4.media.MediaMetadataCompat;
 import android.support.v4.media.session.MediaSessionCompat;
 import android.support.v4.media.session.PlaybackStateCompat;
 import android.util.Base64;
+import android.util.LruCache;
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
@@ -60,6 +61,7 @@ public class NyxoMediaService extends Service {
         public double durationSec = 0;
         public double positionSec = 0;
         public boolean isPlaying = false;
+        public String playbackState = "stopped";
         public boolean isLive = false;
         public boolean hasTrack = false;
     }
@@ -71,6 +73,11 @@ public class NyxoMediaService extends Service {
         return activeService;
     }
 
+    public static boolean isInForeground() {
+        NyxoMediaService svc = activeService;
+        return svc != null && svc.isForeground;
+    }
+
     public static void updateSnapshot(PlaybackSnapshot snap) {
         if (snap != null) {
             latestSnapshot = snap;
@@ -79,21 +86,23 @@ public class NyxoMediaService extends Service {
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService artworkExecutor = Executors.newSingleThreadExecutor();
+    private final LruCache<String, Bitmap> artworkCache = new LruCache<>(16);
+    private final java.util.Set<String> inFlightArtworkUrls =
+        java.util.Collections.synchronizedSet(new java.util.HashSet<>());
 
     private MediaSessionCompat mediaSession;
     private PowerManager.WakeLock wakeLock;
-    private boolean isForeground = false;
+    private volatile boolean isForeground = false;
 
-    private String cachedArtworkUrl = "";
-    private Bitmap cachedArtworkBitmap = null;
     private Bitmap defaultArtworkBitmap = null;
 
     private final BroadcastReceiver noisyReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
             if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent != null ? intent.getAction() : null)) {
-                if (latestSnapshot.isPlaying) {
+                if (isActivePlaybackState(latestSnapshot)) {
                     latestSnapshot.isPlaying = false;
+                    latestSnapshot.playbackState = "paused";
                     syncWakeLock(false);
                     refreshMediaStateAndNotification();
                     detachForegroundKeepNotification();
@@ -130,7 +139,7 @@ public class NyxoMediaService extends Service {
             if (mediaSession != null) {
                 MediaButtonReceiver.handleIntent(mediaSession, intent);
             }
-            if (!isForeground && latestSnapshot.isPlaying) {
+            if (!isForeground && isActivePlaybackState(latestSnapshot)) {
                 promoteForeground();
             }
             return START_NOT_STICKY;
@@ -138,6 +147,7 @@ public class NyxoMediaService extends Service {
 
         if (ACTION_PLAY.equals(action)) {
             latestSnapshot.isPlaying = true;
+            latestSnapshot.playbackState = "buffering";
             syncWakeLock(true);
             refreshMediaStateAndNotification();
             promoteForeground();
@@ -147,6 +157,7 @@ public class NyxoMediaService extends Service {
 
         if (ACTION_PAUSE.equals(action)) {
             latestSnapshot.isPlaying = false;
+            latestSnapshot.playbackState = "paused";
             syncWakeLock(false);
             if (!isForeground) {
                 promoteForeground();
@@ -158,7 +169,7 @@ public class NyxoMediaService extends Service {
         }
 
         if (ACTION_NEXT.equals(action)) {
-            if (!isForeground && latestSnapshot.isPlaying) {
+            if (!isForeground && isActivePlaybackState(latestSnapshot)) {
                 promoteForeground();
             }
             NyxoMediaPlugin.dispatchMediaEvent("next", null);
@@ -166,7 +177,7 @@ public class NyxoMediaService extends Service {
         }
 
         if (ACTION_PREV.equals(action)) {
-            if (!isForeground && latestSnapshot.isPlaying) {
+            if (!isForeground && isActivePlaybackState(latestSnapshot)) {
                 promoteForeground();
             }
             NyxoMediaPlugin.dispatchMediaEvent("previous", null);
@@ -180,7 +191,7 @@ public class NyxoMediaService extends Service {
 
         // ACTION_SYNC: solo actualiza notificacion, MediaSession, WakeLock y primer plano sin rebotar eventos a JS
         applyCurrentState(true);
-        return latestSnapshot.isPlaying ? START_STICKY : START_NOT_STICKY;
+        return isActivePlaybackState(latestSnapshot) ? START_STICKY : START_NOT_STICKY;
     }
 
     public void updateStateFromPlugin(PlaybackSnapshot snap) {
@@ -188,28 +199,50 @@ public class NyxoMediaService extends Service {
         mainHandler.post(() -> applyCurrentState(false));
     }
 
-    public void updatePositionFromPlugin(String mediaId, double positionSec, double durationSec, boolean isPlaying) {
+    public void updatePositionFromPlugin(
+        String mediaId,
+        double positionSec,
+        double durationSec,
+        boolean isPlaying,
+        String playbackState
+    ) {
         PlaybackSnapshot snap = latestSnapshot;
         if (mediaId != null && !mediaId.isEmpty() && !mediaId.equals(snap.mediaId)) {
             // Descartar actualizaciones de posicion atrasadas de una pista anterior
             return;
         }
-        snap.positionSec = positionSec;
+        boolean durationChanged = durationSec > 0 && Math.abs(durationSec - snap.durationSec) >= 1.0;
+        snap.positionSec = Math.max(0.0, positionSec);
         if (durationSec > 0) snap.durationSec = durationSec;
-        snap.isPlaying = isPlaying;
+        if (playbackState != null && !playbackState.trim().isEmpty()) {
+            snap.playbackState = playbackState.trim().toLowerCase();
+            snap.isPlaying = "playing".equals(snap.playbackState);
+        } else if (!"buffering".equals(snap.playbackState)) {
+            snap.isPlaying = isPlaying;
+            snap.playbackState = isPlaying ? "playing" : (snap.hasTrack ? "paused" : "stopped");
+        }
         mainHandler.post(() -> {
+            if (durationChanged) {
+                updateMediaMetadataCompat();
+            }
             updatePlaybackStateCompat();
-            syncWakeLock(latestSnapshot.isPlaying);
+            syncWakeLock(isActivePlaybackState(latestSnapshot));
         });
+    }
+
+    private boolean isActivePlaybackState(PlaybackSnapshot snap) {
+        if (snap == null) return false;
+        return "playing".equals(snap.playbackState) || "buffering".equals(snap.playbackState) || snap.isPlaying;
     }
 
     private void applyCurrentState(boolean fromStartCommand) {
         PlaybackSnapshot snap = latestSnapshot;
-        syncWakeLock(snap.isPlaying);
+        boolean keepForeground = snap.hasTrack && isActivePlaybackState(snap);
+        syncWakeLock(keepForeground);
         ensureArtworkAsync(snap.mediaId, snap.artworkUrl);
         refreshMediaStateAndNotification();
 
-        if (snap.isPlaying) {
+        if (keepForeground) {
             promoteForeground();
         } else if (fromStartCommand && !isForeground) {
             // Cumplir contrato de startForegroundService antes de desacoplar en pausa
@@ -238,6 +271,7 @@ public class NyxoMediaService extends Service {
                 @Override
                 public void onPlay() {
                     latestSnapshot.isPlaying = true;
+                    latestSnapshot.playbackState = "buffering";
                     syncWakeLock(true);
                     refreshMediaStateAndNotification();
                     promoteForeground();
@@ -247,6 +281,7 @@ public class NyxoMediaService extends Service {
                 @Override
                 public void onPause() {
                     latestSnapshot.isPlaying = false;
+                    latestSnapshot.playbackState = "paused";
                     syncWakeLock(false);
                     refreshMediaStateAndNotification();
                     detachForegroundKeepNotification();
@@ -318,6 +353,10 @@ public class NyxoMediaService extends Service {
     private void refreshMediaStateAndNotification() {
         updateMediaMetadataCompat();
         updatePlaybackStateCompat();
+        publishNotificationSafe();
+    }
+
+    private void publishNotificationSafe() {
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm != null && latestSnapshot.hasTrack) {
             try {
@@ -329,6 +368,7 @@ public class NyxoMediaService extends Service {
     private void updateMediaMetadataCompat() {
         if (mediaSession == null) return;
         PlaybackSnapshot snap = latestSnapshot;
+        mediaSession.setActive(snap.hasTrack);
         long durationMs = (snap.isLive || snap.durationSec <= 0) ? -1L : (long) (snap.durationSec * 1000.0);
         Bitmap art = getCurrentArtworkBitmap();
 
@@ -348,11 +388,22 @@ public class NyxoMediaService extends Service {
     private void updatePlaybackStateCompat() {
         if (mediaSession == null) return;
         PlaybackSnapshot snap = latestSnapshot;
-        int state = snap.isPlaying
-            ? PlaybackStateCompat.STATE_PLAYING
-            : (snap.hasTrack ? PlaybackStateCompat.STATE_PAUSED : PlaybackStateCompat.STATE_STOPPED);
+        int state;
+        float speed;
+        if ("buffering".equals(snap.playbackState)) {
+            state = PlaybackStateCompat.STATE_BUFFERING;
+            speed = 0.0f;
+        } else if ("playing".equals(snap.playbackState) || snap.isPlaying) {
+            state = PlaybackStateCompat.STATE_PLAYING;
+            speed = 1.0f;
+        } else if (snap.hasTrack) {
+            state = PlaybackStateCompat.STATE_PAUSED;
+            speed = 0.0f;
+        } else {
+            state = PlaybackStateCompat.STATE_STOPPED;
+            speed = 0.0f;
+        }
         long posMs = Math.max(0L, (long) (snap.positionSec * 1000.0));
-        float speed = snap.isPlaying ? 1.0f : 0.0f;
         long actions =
             PlaybackStateCompat.ACTION_PLAY |
             PlaybackStateCompat.ACTION_PAUSE |
@@ -371,13 +422,14 @@ public class NyxoMediaService extends Service {
 
     private Notification buildMediaNotification() {
         PlaybackSnapshot snap = latestSnapshot;
+        boolean ongoingActive = isActivePlaybackState(snap);
 
         Intent openIntent = new Intent(this, MainActivity.class);
         openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         PendingIntent contentIntent = PendingIntent.getActivity(this, 0, openIntent, pendingIntentFlags());
 
         PendingIntent prevIntent = serviceActionIntent(ACTION_PREV, 1);
-        PendingIntent toggleIntent = serviceActionIntent(snap.isPlaying ? ACTION_PAUSE : ACTION_PLAY, 2);
+        PendingIntent toggleIntent = serviceActionIntent(ongoingActive ? ACTION_PAUSE : ACTION_PLAY, 2);
         PendingIntent nextIntent = serviceActionIntent(ACTION_NEXT, 3);
         PendingIntent stopIntent = serviceActionIntent(ACTION_STOP, 4);
 
@@ -391,14 +443,15 @@ public class NyxoMediaService extends Service {
             .setSubText(safeStr(snap.album, "Nyxo"))
             .setContentIntent(contentIntent)
             .setDeleteIntent(stopIntent)
+            .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
-            .setOngoing(snap.isPlaying)
+            .setOngoing(ongoingActive)
             .addAction(android.R.drawable.ic_media_previous, "Anterior", prevIntent)
             .addAction(
-                snap.isPlaying ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play,
-                snap.isPlaying ? "Pausar" : "Reproducir",
+                ongoingActive ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play,
+                ongoingActive ? "Pausar" : "Reproducir",
                 toggleIntent
             )
             .addAction(android.R.drawable.ic_media_next, "Siguiente", nextIntent);
@@ -442,6 +495,7 @@ public class NyxoMediaService extends Service {
     private void stopAndClearService() {
         syncWakeLock(false);
         latestSnapshot.isPlaying = false;
+        latestSnapshot.playbackState = "stopped";
         updatePlaybackStateCompat();
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -469,8 +523,12 @@ public class NyxoMediaService extends Service {
     }
 
     private Bitmap getCurrentArtworkBitmap() {
-        if (cachedArtworkBitmap != null && !cachedArtworkBitmap.isRecycled()) {
-            return cachedArtworkBitmap;
+        String url = safeStr(latestSnapshot != null ? latestSnapshot.artworkUrl : "", "");
+        if (!url.isEmpty() && !url.startsWith("./")) {
+            Bitmap hit = artworkCache.get(url);
+            if (hit != null && !hit.isRecycled()) {
+                return hit;
+            }
         }
         return defaultArtworkBitmap;
     }
@@ -478,27 +536,36 @@ public class NyxoMediaService extends Service {
     private void ensureArtworkAsync(String expectedMediaId, String rawUrl) {
         String url = rawUrl != null ? rawUrl.trim() : "";
         if (url.isEmpty() || url.startsWith("./")) {
-            cachedArtworkUrl = "";
-            cachedArtworkBitmap = null;
             return;
         }
-        if (url.equals(cachedArtworkUrl) && cachedArtworkBitmap != null && !cachedArtworkBitmap.isRecycled()) {
+        Bitmap cached = artworkCache.get(url);
+        if (cached != null && !cached.isRecycled()) {
             return;
         }
-        cachedArtworkUrl = url;
-        cachedArtworkBitmap = null;
+        if (!inFlightArtworkUrls.add(url)) {
+            return;
+        }
         artworkExecutor.execute(() -> {
-            Bitmap bmp = decodeArtworkUrl(url);
+            Bitmap bmp = null;
+            try {
+                bmp = decodeArtworkUrl(url);
+                if (bmp != null) {
+                    artworkCache.put(url, bmp);
+                }
+            } finally {
+                inFlightArtworkUrls.remove(url);
+            }
+            final Bitmap finalBmp = bmp;
             mainHandler.post(() -> {
+                if (finalBmp == null || finalBmp.isRecycled()) return;
                 PlaybackSnapshot cur = latestSnapshot;
-                if (!url.equals(cur.artworkUrl)) return;
-                if (expectedMediaId != null && !expectedMediaId.isEmpty() && !expectedMediaId.equals(cur.mediaId)) {
+                String curUrl = cur != null && cur.artworkUrl != null ? cur.artworkUrl.trim() : "";
+                if (!url.equals(curUrl)) return;
+                if (expectedMediaId != null && !expectedMediaId.isEmpty() && cur != null && !expectedMediaId.equals(cur.mediaId)) {
                     return;
                 }
-                if (bmp != null) {
-                    cachedArtworkBitmap = bmp;
-                    refreshMediaStateAndNotification();
-                }
+                updateMediaMetadataCompat();
+                publishNotificationSafe();
             });
         });
     }
@@ -516,28 +583,45 @@ public class NyxoMediaService extends Service {
             if (!url.startsWith("http://") && !url.startsWith("https://")) {
                 return null;
             }
-            HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
-            conn.setConnectTimeout(3500);
-            conn.setReadTimeout(3500);
-            conn.setRequestProperty("User-Agent", MOBILE_UA);
-            conn.connect();
-            if (conn.getResponseCode() >= 400) {
-                conn.disconnect();
-                return null;
-            }
-            try (InputStream is = conn.getInputStream(); ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
-                byte[] buf = new byte[8192];
-                int n;
-                int total = 0;
-                while ((n = is.read(buf)) != -1) {
-                    total += n;
-                    if (total > 4 * 1024 * 1024) break;
-                    bos.write(buf, 0, n);
+            String currentUrl = url;
+            for (int hop = 0; hop < 3; hop++) {
+                HttpURLConnection conn = (HttpURLConnection) new URL(currentUrl).openConnection();
+                conn.setInstanceFollowRedirects(true);
+                conn.setConnectTimeout(3000);
+                conn.setReadTimeout(3500);
+                conn.setRequestProperty("User-Agent", MOBILE_UA);
+                conn.connect();
+                int code = conn.getResponseCode();
+                if (code == HttpURLConnection.HTTP_MOVED_PERM ||
+                    code == HttpURLConnection.HTTP_MOVED_TEMP ||
+                    code == HttpURLConnection.HTTP_SEE_OTHER ||
+                    code == 307 ||
+                    code == 308) {
+                    String location = conn.getHeaderField("Location");
+                    conn.disconnect();
+                    if (location == null || location.trim().isEmpty()) return null;
+                    currentUrl = new URL(new URL(currentUrl), location.trim()).toString();
+                    continue;
                 }
-                return decodeSampledBytes(bos.toByteArray(), MAX_ARTWORK_PX);
-            } finally {
-                conn.disconnect();
+                if (code >= 400) {
+                    conn.disconnect();
+                    return null;
+                }
+                try (InputStream is = conn.getInputStream(); ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    int total = 0;
+                    while ((n = is.read(buf)) != -1) {
+                        total += n;
+                        if (total > 4 * 1024 * 1024) break;
+                        bos.write(buf, 0, n);
+                    }
+                    return decodeSampledBytes(bos.toByteArray(), MAX_ARTWORK_PX);
+                } finally {
+                    conn.disconnect();
+                }
             }
+            return null;
         } catch (Throwable ignored) {
             return null;
         }
@@ -590,7 +674,7 @@ public class NyxoMediaService extends Service {
     @Override
     public void onTaskRemoved(Intent rootIntent) {
         super.onTaskRemoved(rootIntent);
-        if (!latestSnapshot.isPlaying) {
+        if (!isActivePlaybackState(latestSnapshot)) {
             stopAndClearService();
         }
     }
@@ -608,6 +692,7 @@ public class NyxoMediaService extends Service {
                 mediaSession.release();
             } catch (Throwable ignored) {}
         }
+        artworkCache.evictAll();
         artworkExecutor.shutdownNow();
         super.onDestroy();
     }

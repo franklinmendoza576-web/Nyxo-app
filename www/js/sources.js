@@ -448,16 +448,31 @@ export class NyxoCatalogService {
 
   warmUpPools() {
     this._refreshPoolsInBackground();
-    if (!this._fastestInvidious) {
+    if (!this._fastestInvidious || this._isDead(this._fastestInvidious)) {
       this._racePool(
         this._invidiousPool,
         "_fastestInvidious",
         "nyxo_fast_invidious",
         async (host, signal) => {
-          const stats = await httpGetJson(`${host}/api/v1/stats`, {}, 2500, {}, signal);
-          return stats?.software ? stats : null;
+          const v = await httpGetJson(`${host}/api/v1/videos/1N4Dm2AIEzc`, {}, 3000, {}, signal);
+          return Array.isArray(v?.adaptiveFormats) && v.adaptiveFormats.length ? host : null;
         },
-        6
+        6,
+        false
+      ).catch(() => {});
+    }
+    if (!this._fastestPiped || this._isDead(this._fastestPiped)) {
+      this._racePool(
+        this._pipedPool,
+        "_fastestPiped",
+        "nyxo_fast_piped",
+        async (host, signal) => {
+          const res = await httpGetJson(`${host}/search`, { q: "music", filter: "music_songs" }, 3000, {}, signal);
+          const items = Array.isArray(res) ? res : res?.items;
+          return Array.isArray(items) && items.length ? host : null;
+        },
+        6,
+        false
       ).catch(() => {});
     }
   }
@@ -699,30 +714,20 @@ export class NyxoCatalogService {
       const cached = this._streamUrlCache.get(vid);
       if (cached && cached.exp > Date.now()) return cached.info;
 
-      // Camino rapido (<1s): usar instancia Invidious cacheada (o detectar la mas rapida con /stats) y construir proxy M4A itag=140 local=true directo sin esperar 6s de scraping
-      let fastHost = this._fastestInvidious;
-      if (!fastHost || this._isDead(fastHost)) {
-        const probe = await this._racePool(
-          this._invidiousPool,
-          "_fastestInvidious",
-          "nyxo_fast_invidious",
-          async (host, signal) => {
-            const st = await httpGetJson(`${host}/api/v1/stats`, {}, 2500, {}, signal);
-            return st?.software ? host : null;
-          },
-          6
-        );
-        fastHost = probe?.host || null;
-      }
-      if (fastHost) {
-        const info = {
-          url: `${fastHost}/latest_version?id=${encodeURIComponent(vid)}&itag=140&local=true`,
-          duration: 0,
-          source: "invidious",
-          host: fastHost,
-        };
-        this._streamUrlCache.set(vid, { exp: Date.now() + 25 * 60 * 1000, info });
-        return info;
+      // Camino rapido (<1s): usar instancia Invidious precalentada y verificar itag=140 con sonda Range 0-1
+      const fastHost = this._fastestInvidious;
+      if (fastHost && !this._isDead(fastHost)) {
+        const fastUrl = `${fastHost}/latest_version?id=${encodeURIComponent(vid)}&itag=140&local=true`;
+        if (await probeAudioStreamUrl(fastUrl, 2400)) {
+          const info = {
+            url: fastUrl,
+            duration: 0,
+            source: "invidious",
+            host: fastHost,
+          };
+          this._streamUrlCache.set(vid, { exp: Date.now() + 25 * 60 * 1000, info });
+          return info;
+        }
       }
     }
 

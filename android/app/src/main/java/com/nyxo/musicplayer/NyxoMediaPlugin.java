@@ -63,15 +63,6 @@ public class NyxoMediaPlugin extends Plugin {
         });
     }
 
-    public static void dispatchDuckEvent(boolean isDucking) {
-        NyxoMediaPlugin plugin = activeInstance;
-        if (plugin == null) return;
-        JSObject payload = new JSObject();
-        payload.put("action", "duck");
-        payload.put("isDucking", isDucking);
-        MAIN_HANDLER.post(() -> plugin.notifyListeners("mediaAction", payload));
-    }
-
     @PluginMethod
     public void requestNotificationPermission(PluginCall call) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
@@ -112,15 +103,26 @@ public class NyxoMediaPlugin extends Plugin {
         snap.artworkUrl = call.getString("artworkUrl", "");
         snap.durationSec = call.getDouble("duration", 0.0);
         snap.positionSec = call.getDouble("position", 0.0);
-        snap.isPlaying = Boolean.TRUE.equals(call.getBoolean("isPlaying", false));
         snap.isLive = Boolean.TRUE.equals(call.getBoolean("isLive", false));
         snap.hasTrack = Boolean.TRUE.equals(call.getBoolean("hasTrack", true));
 
+        boolean rawIsPlaying = Boolean.TRUE.equals(call.getBoolean("isPlaying", false));
+        String reqState = call.getString("playbackState", "");
+        if (reqState == null || reqState.trim().isEmpty()) {
+            reqState = snap.hasTrack ? (rawIsPlaying ? "playing" : "paused") : "stopped";
+        } else {
+            reqState = reqState.trim().toLowerCase();
+        }
+        snap.playbackState = reqState;
+        snap.isPlaying = "playing".equals(reqState);
+
+        boolean activeOrBuffering = "playing".equals(reqState) || "buffering".equals(reqState);
         NyxoMediaService.updateSnapshot(snap);
         NyxoMediaService service = NyxoMediaService.getInstance();
-        if (service != null) {
+        if (service != null && (!activeOrBuffering || NyxoMediaService.isInForeground())) {
             service.updateStateFromPlugin(snap);
-        } else if (snap.isPlaying) {
+        } else if (activeOrBuffering) {
+            // Requisito While-In-Use Android 14-17: iniciar/promover FGS de inmediato mientras la UI esta en primer plano
             startMediaServiceSafe();
         }
         JSObject ret = new JSObject();
@@ -134,10 +136,11 @@ public class NyxoMediaPlugin extends Plugin {
         double position = call.getDouble("position", 0.0);
         double duration = call.getDouble("duration", 0.0);
         boolean isPlaying = Boolean.TRUE.equals(call.getBoolean("isPlaying", false));
+        String playbackState = call.getString("playbackState", "");
 
         NyxoMediaService service = NyxoMediaService.getInstance();
         if (service != null) {
-            service.updatePositionFromPlugin(mediaId, position, duration, isPlaying);
+            service.updatePositionFromPlugin(mediaId, position, duration, isPlaying, playbackState);
         }
         JSObject ret = new JSObject();
         ret.put("ok", true);
@@ -151,7 +154,7 @@ public class NyxoMediaPlugin extends Plugin {
             Intent stopIntent = new Intent(ctx, NyxoMediaService.class);
             stopIntent.setAction(NyxoMediaService.ACTION_STOP);
             ctx.startService(stopIntent);
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
         JSObject ret = new JSObject();
         ret.put("ok", true);
         call.resolve(ret);
@@ -163,6 +166,6 @@ public class NyxoMediaPlugin extends Plugin {
         intent.setAction(NyxoMediaService.ACTION_SYNC);
         try {
             ContextCompat.startForegroundService(ctx, intent);
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
     }
 }

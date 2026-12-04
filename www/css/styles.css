@@ -124,11 +124,38 @@ body {
   color: var(--nyxo-cyan);
 }
 
+@keyframes nyxoSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .glass-circle-btn.play-primary {
+  position: relative;
   background: var(--nyxo-gradient);
   color: #060910;
   border-color: rgba(255, 255, 255, 0.65);
   font-weight: 800;
+}
+
+.glass-circle-btn.play-primary.is-loading {
+  color: transparent !important;
+  opacity: 0.92;
+}
+
+.glass-circle-btn.play-primary.is-loading::after {
+  content: "";
+  position: absolute;
+  width: 52%;
+  height: 52%;
+  border-radius: 50%;
+  border: 2.5px solid rgba(6, 9, 16, 0.22);
+  border-top-color: #060910;
+  animation: nyxoSpin 0.72s linear infinite;
+  will-change: transform;
 }
 
 .glass-circle-btn .dot {
@@ -355,6 +382,22 @@ body {
   gap: 8px;
   height: 44px;
   padding: 0 14px;
+  transition: border-color 0.16s ease;
+}
+
+.search-pill.is-searching {
+  border-color: var(--glass-border-bright);
+}
+
+.search-spinner {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 2px solid rgba(124, 232, 247, 0.25);
+  border-top-color: var(--nyxo-cyan);
+  animation: nyxoSpin 0.72s linear infinite;
+  flex-shrink: 0;
+  will-change: transform;
 }
 
 .search-icon {
