@@ -1,4 +1,4 @@
-name: Build Nyxo Android APK
+name: Build VynCloud Android APK
 
 on:
   push:
@@ -10,7 +10,7 @@ on:
 
 jobs:
   build-android-apk:
-    name: Compilar APK Debug (Nyxo)
+    name: Compilar APK Debug (VynCloud)
     runs-on: ubuntu-latest
 
     steps:
@@ -49,6 +49,6 @@ jobs:
       - name: Upload app-debug.apk artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nyxo-app-debug
+          name: vyncloud-app-debug
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error

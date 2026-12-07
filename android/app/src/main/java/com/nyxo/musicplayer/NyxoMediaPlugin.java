@@ -107,9 +107,9 @@ public class NyxoMediaPlugin extends Plugin {
     public void updatePlaybackState(PluginCall call) {
         NyxoMediaService.PlaybackSnapshot snap = new NyxoMediaService.PlaybackSnapshot();
         snap.mediaId = call.getString("mediaId", "");
-        snap.title = call.getString("title", "Nyxo");
+        snap.title = call.getString("title", "VynCloud");
         snap.artist = call.getString("artist", "Offline & Online");
-        snap.album = call.getString("album", "Nyxo");
+        snap.album = call.getString("album", "VynCloud");
         snap.artworkUrl = call.getString("artworkUrl", "");
         snap.durationSec = safeDurationSec(call.getDouble("duration", 0.0));
         snap.positionSec = safePositionSec(call.getDouble("position", 0.0));

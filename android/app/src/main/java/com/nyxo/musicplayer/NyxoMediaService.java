@@ -54,9 +54,9 @@ public class NyxoMediaService extends Service {
 
     public static final class PlaybackSnapshot {
         public String mediaId = "";
-        public String title = "Nyxo";
+        public String title = "VynCloud";
         public String artist = "Offline & Online";
-        public String album = "Nyxo";
+        public String album = "VynCloud";
         public String artworkUrl = "";
         public double durationSec = 0;
         public double positionSec = 0;
@@ -345,7 +345,7 @@ public class NyxoMediaService extends Service {
     private void initWakeLock() {
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         if (pm != null) {
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Nyxo::MediaPlaybackWakeLock");
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VynCloud::MediaPlaybackWakeLock");
             wakeLock.setReferenceCounted(false);
         }
     }
@@ -365,10 +365,10 @@ public class NyxoMediaService extends Service {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationChannel channel = new NotificationChannel(
                 CHANNEL_ID,
-                "Reproducción Nyxo",
+                "Reproducción VynCloud",
                 NotificationManager.IMPORTANCE_LOW
             );
-            channel.setDescription("Controles multimedia en segundo plano de Nyxo");
+            channel.setDescription("Controles multimedia en segundo plano de VynCloud");
             channel.setShowBadge(false);
             channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
             NotificationManager nm = getSystemService(NotificationManager.class);
@@ -403,10 +403,10 @@ public class NyxoMediaService extends Service {
         Bitmap art = getCurrentArtworkBitmap();
 
         MediaMetadataCompat.Builder meta = new MediaMetadataCompat.Builder()
-            .putString(MediaMetadataCompat.METADATA_KEY_MEDIA_ID, safeStr(snap.mediaId, "nyxo-track"))
-            .putString(MediaMetadataCompat.METADATA_KEY_TITLE, safeStr(snap.title, "Nyxo"))
+            .putString(MediaMetadataCompat.METADATA_KEY_MEDIA_ID, safeStr(snap.mediaId, "vyncloud-track"))
+            .putString(MediaMetadataCompat.METADATA_KEY_TITLE, safeStr(snap.title, "VynCloud"))
             .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, safeStr(snap.artist, "Offline & Online"))
-            .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, safeStr(snap.album, "Nyxo"))
+            .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, safeStr(snap.album, "VynCloud"))
             .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, durationMs);
         if (art != null) {
             meta.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, art);
@@ -468,9 +468,9 @@ public class NyxoMediaService extends Service {
         NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_nyxo_note)
             .setLargeIcon(largeIcon)
-            .setContentTitle(safeStr(snap.title, "Nyxo"))
+            .setContentTitle(safeStr(snap.title, "VynCloud"))
             .setContentText(safeStr(snap.artist, "Offline & Online"))
-            .setSubText(safeStr(snap.album, "Nyxo"))
+            .setSubText(safeStr(snap.album, "VynCloud"))
             .setContentIntent(contentIntent)
             .setDeleteIntent(stopIntent)
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
@@ -690,7 +690,7 @@ public class NyxoMediaService extends Service {
     }
 
     private Bitmap loadFallbackBitmap() {
-        try (InputStream is = getAssets().open("public/assets/nyxo_logo_glass.png")) {
+        try (InputStream is = getAssets().open("public/assets/vyncloud_icon.png")) {
             Bitmap bmp = BitmapFactory.decodeStream(is);
             if (bmp != null) return downscaleBitmap(bmp, MAX_ARTWORK_PX);
         } catch (Throwable ignored) {}
