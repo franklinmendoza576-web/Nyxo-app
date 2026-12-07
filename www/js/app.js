@@ -31,6 +31,14 @@ function nyxoGradientColors(count) {
   return out;
 }
 
+function syncRangeFill(el) {
+  if (!el) return;
+  const max = Math.max(0.0001, Number(el.max || 100));
+  const val = Math.max(0, Math.min(max, Number(el.value || 0)));
+  const pct = (val / max) * 100;
+  el.style.setProperty("--nyxo-range-pct", `${pct.toFixed(2)}%`);
+}
+
 function fmtTime(sec) {
   if (!Number.isFinite(sec) || sec <= 0) return "00:00";
   const tot = Math.floor(sec);
@@ -147,7 +155,9 @@ class NyxoApp {
     this.audio.defaultMuted = false;
     this.audio.muted = false;
     this.audio.volume = this.volume;
-    document.getElementById("volRange").value = String(this.volume);
+    const volRangeEl = document.getElementById("volRange");
+    volRangeEl.value = String(this.volume);
+    syncRangeFill(volRangeEl);
 
     this.initSpectrumBars();
     this.bindUi();
@@ -230,6 +240,7 @@ class NyxoApp {
       el.addEventListener("input", () => {
         this.isSeeking = true;
         const pos = Number(el.value);
+        syncRangeFill(el);
         document.getElementById("posTime").textContent = fmtTime(pos);
         document.getElementById("npPosTime").textContent = fmtTime(pos);
       });
@@ -247,6 +258,7 @@ class NyxoApp {
       this.volume = Number(e.target.value);
       this.muted = this.volume === 0;
       this.audio.volume = this.volume;
+      syncRangeFill(e.target);
       this.db.setSetting("volume", String(this.volume));
       this.updateChrome();
     });
@@ -464,10 +476,14 @@ class NyxoApp {
       document.getElementById("durTime").textContent = fmtTime(dur);
       document.getElementById("npDurTime").textContent = fmtTime(dur);
       const max = Math.max(1, dur);
-      document.getElementById("seekRange").max = String(max);
-      document.getElementById("seekRange").value = String(Math.min(max, cur));
-      document.getElementById("npSeekRange").max = String(max);
-      document.getElementById("npSeekRange").value = String(Math.min(max, cur));
+      const seekRangeEl = document.getElementById("seekRange");
+      const npSeekRangeEl = document.getElementById("npSeekRange");
+      seekRangeEl.max = String(max);
+      seekRangeEl.value = String(Math.min(max, cur));
+      npSeekRangeEl.max = String(max);
+      npSeekRangeEl.value = String(Math.min(max, cur));
+      syncRangeFill(seekRangeEl);
+      syncRangeFill(npSeekRangeEl);
       this.syncNativePosition(false);
     });
 
@@ -1393,8 +1409,12 @@ class NyxoApp {
     document.getElementById("npPosTime").textContent = "00:00";
     document.getElementById("durTime").textContent = initialCatalogDur > 0 ? fmtTime(initialCatalogDur) : "00:00";
     document.getElementById("npDurTime").textContent = initialCatalogDur > 0 ? fmtTime(initialCatalogDur) : "00:00";
-    document.getElementById("seekRange").value = "0";
-    document.getElementById("npSeekRange").value = "0";
+    const seekRangeReset = document.getElementById("seekRange");
+    const npSeekRangeReset = document.getElementById("npSeekRange");
+    seekRangeReset.value = "0";
+    npSeekRangeReset.value = "0";
+    syncRangeFill(seekRangeReset);
+    syncRangeFill(npSeekRangeReset);
 
     // Requisito While-In-Use Android 14-17: iniciar/promover ForegroundService de inmediato al pulsar Play
     void this.syncNativePlaybackState(autoPlay ? "buffering" : "paused", playRequestId, track);
