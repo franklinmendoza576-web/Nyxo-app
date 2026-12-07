@@ -4,6 +4,7 @@
 // - iTunes / Deezer solo para metadatos exactos y portadas; resolucion automatica de audio completo (>60s) al reproducir/descargar
 
 const HTTP_TIMEOUT_MS = 3500;
+const SEARCH_TIMEOUT_MS = 3000;
 const SUGGEST_TIMEOUT_MS = 1500;
 const INSTANCE_COOLDOWN_MS = 90000;
 const STREAM_CACHE_TTL_MS = 30 * 60 * 1000;
@@ -767,7 +768,13 @@ export class NyxoCatalogService {
       "_fastestInvidious",
       "nyxo_fast_invidious",
       async (host, signal) => {
-        const list = await httpGetJson(`${host}/api/v1/search`, { q: clean, type: "video" }, HTTP_TIMEOUT_MS, {}, signal);
+        const list = await httpGetJson(
+          `${host}/api/v1/search`,
+          { q: clean, type: "video" },
+          opts?.timeoutMs || SEARCH_TIMEOUT_MS,
+          {},
+          signal
+        );
         if (!Array.isArray(list) || !list.length) return null;
         return list;
       },
@@ -825,7 +832,13 @@ export class NyxoCatalogService {
       "_fastestPiped",
       "nyxo_fast_piped",
       async (host, signal) => {
-        const res = await httpGetJson(`${host}/search`, { q: clean, filter: "music_songs" }, HTTP_TIMEOUT_MS, {}, signal);
+        const res = await httpGetJson(
+          `${host}/search`,
+          { q: clean, filter: "music_songs" },
+          opts?.timeoutMs || SEARCH_TIMEOUT_MS,
+          {},
+          signal
+        );
         const items = Array.isArray(res) ? res : res?.items;
         if (!Array.isArray(items) || !items.length) return null;
         return items;
@@ -1309,6 +1322,47 @@ export class NyxoCatalogService {
 
   // --- Resolucion automatica de pista completa (>60s) al reproducir / descargar ---
 
+  getCachedFullTrack(track) {
+    if (!track || track.isLive || track.hasOfflineBlob || track.source === "local") return null;
+    if (track.streamUrl && !track.isPreview && (Number(track.duration || 0) >= MIN_FULL_DURATION_SEC || track.source === "audius" || track.source === "archive")) {
+      return track;
+    }
+    const refDur = Number(
+      track.catalogDuration || (Number(track.duration) >= MIN_FULL_DURATION_SEC ? track.duration : 0) || 0
+    );
+    const cached = this._resolvedTrackCache.get(track.id);
+    if (cached && cached.exp > Date.now()) {
+      const cDur = Number(cached.patch?.duration || 0);
+      const durBad = refDur >= MIN_FULL_DURATION_SEC && (!cDur || Math.abs(cDur - refDur) > MAX_DURATION_DIFF_SEC);
+      if (!durBad) {
+        return { ...track, ...cached.patch, isPreview: false, isFullTrack: true };
+      }
+      this._resolvedTrackCache.delete(track.id);
+    }
+    const vid = track.videoId || (String(track.id || "").startsWith("yt:") ? track.id.slice(3) : "");
+    if (vid) {
+      const sCached = this._streamUrlCache.get(vid);
+      if (sCached && sCached.exp > Date.now() && sCached.info?.url) {
+        const sDur = Number(sCached.info.duration || track.duration || 0);
+        const durBad = refDur >= MIN_FULL_DURATION_SEC && (!sDur || Math.abs(sDur - refDur) > MAX_DURATION_DIFF_SEC);
+        if (!durBad) {
+          return {
+            ...track,
+            videoId: vid,
+            streamUrl: sCached.info.url,
+            duration: sDur >= MIN_FULL_DURATION_SEC ? sDur : refDur,
+            catalogDuration: refDur || sDur,
+            source: sCached.info.source || track.source,
+            isPreview: false,
+            isFullTrack: true,
+          };
+        }
+        this._streamUrlCache.delete(vid);
+      }
+    }
+    return null;
+  }
+
   async preResolveTrack(track, opts = {}) {
     if (!track || track.isLive || track.hasOfflineBlob || track.source === "local") return null;
     if (opts?.signal?.aborted) return null;
@@ -1386,7 +1440,7 @@ export class NyxoCatalogService {
         (hasRefDur && track.source !== "audius" && track.source !== "archive")
     );
 
-    // 1. Si ya tenemos videoId valido (Piped/Invidious) y no esta excluido, resolver stream validando duracion
+    // 1. Si ya tenemos videoId (Piped/Invidious): resolver stream directo sin segunda busqueda
     const vid = track.videoId || (String(track.id || "").startsWith("yt:") ? track.id.slice(3) : "");
     if (vid && !excludedSet.has(vid) && (!track.streamUrl || track.source === "invidious" || track.source === "piped")) {
       const info = await this.resolveYoutubeAudioUrl(vid, {
@@ -1416,6 +1470,8 @@ export class NyxoCatalogService {
         }
         this._streamUrlCache.delete(vid);
       }
+      // Ya tenia videoId real: no disparar segunda busqueda de coincidencias
+      return null;
     }
 
     // 2. Ya es pista completa directa (ej. Audius / Archive >= 60s) no comercial ni excluida
@@ -1565,11 +1621,11 @@ export class NyxoCatalogService {
     if (cached && cached.exp > Date.now()) return this._enrich(cached.items);
 
     const [invRes, pipRes, audRes, dzRes, itRes, archRes] = await Promise.allSettled([
-      this.searchInvidious(clean, 12),
-      this.searchPipedFast(clean, 12),
+      this.searchInvidious(clean, 14, { timeoutMs: SEARCH_TIMEOUT_MS }),
+      this.searchPipedFast(clean, 14, { timeoutMs: SEARCH_TIMEOUT_MS }),
       this.searchAudius(clean, "Todos", 10),
-      this.searchDeezer(clean, 8),
-      this.searchItunes(clean, 8),
+      this.searchDeezer(clean, 8, { timeoutMs: SEARCH_TIMEOUT_MS }),
+      this.searchItunes(clean, 8, { timeoutMs: SEARCH_TIMEOUT_MS }),
       this.searchArchiveMusic(clean, 5),
     ]);
 
@@ -1644,7 +1700,8 @@ export class NyxoCatalogService {
     });
 
     const hasFullMatches = fullPool.length > 0;
-    const rawCombined = hasFullMatches ? [...officialRanked, ...fullPool] : [...officialRanked];
+    // Priorizar resultados con videoId / stream completo directo para reproducir sin segunda busqueda
+    const rawCombined = hasFullMatches ? fullPool : officialRanked;
     const cleanCombined = wantsAltered ? rawCombined : rawCombined.filter((t) => !isAlteredVersion(t));
     const allCandidates = cleanCombined.length ? cleanCombined : rawCombined;
 

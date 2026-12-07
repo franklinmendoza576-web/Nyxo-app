@@ -838,7 +838,10 @@ class NyxoApp {
     };
 
     const onStart = (y, target) => {
-      if (window.innerWidth > 860 || this.currentView !== "now_playing") return;
+      const isHorizontalTvOrPc = Boolean(
+        window.matchMedia?.("(min-width: 768px), (orientation: landscape) and (max-height: 640px)")?.matches
+      );
+      if (isHorizontalTvOrPc || this.currentView !== "now_playing") return;
       if (target?.closest?.("button")) return;
       dragging = true;
       startY = y;
@@ -1753,6 +1756,29 @@ class NyxoApp {
         }
       }, 2000);
     } else {
+      const cachedReady = this.catalog.getCachedFullTrack(track);
+      if (cachedReady?.streamUrl) {
+        track = {
+          ...track,
+          ...cachedReady,
+          title: track.title,
+          artist: track.artist,
+          coverUrl: track.coverUrl || cachedReady.coverUrl,
+          album: track.album || cachedReady.album,
+          catalogDuration: initialCatalogDur || cachedReady.duration || 0,
+          duration: Number(cachedReady.duration || initialCatalogDur || 0),
+          queueUid: expectedQueueUid,
+          isPreview: false,
+          isFullTrack: true,
+        };
+        const slotCached = this.findQueueIndexByUid(expectedQueueUid);
+        if (slotCached >= 0) {
+          this.queue[slotCached] = track;
+          this.queueIndex = slotCached;
+        }
+        this.currentTrack = track;
+      }
+
       const needsResolve =
         !track.isLive &&
         (!track.streamUrl ||
