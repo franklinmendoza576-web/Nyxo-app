@@ -121,6 +121,8 @@ class NyxoApp {
     this.fadeRaf = null;
     this.fadeToken = 0;
     this.prefetchTimer = null;
+    this.searchPrefetchTimer = null;
+    this.prefetchAbortCtrl = null;
     this.notifRequested = false;
     this._lastNativePosSync = 0;
     this._lastNativeStateKey = "";
@@ -530,13 +532,19 @@ class NyxoApp {
         void this.renderCurrentView();
       }
       this.startSpectrum();
-      if (this.prefetchTimer) clearTimeout(this.prefetchTimer);
-      if (t && !t.isLive && !t.hasOfflineBlob && !this.offlineMode && t.streamUrl) {
-        // Diferir cacheo offline 3s para priorizar buffering directo y pre-resolucion de la siguiente cancion
-        this.prefetchTimer = setTimeout(() => {
-          if (reqId === this.playRequestId && !this.audio.paused && this.currentTrack?.id === t.id) {
-            this.prefetchOfflineSilent(t);
-          }
+      this.cancelActivePrefetch();
+      if (t && !t.isLive && !this.offlineMode && navigator.onLine) {
+        // Tras 3s de reproduccion estable, pre-resolver index+1 en segundo plano y luego cachear offline
+        this.prefetchTimer = setTimeout(async () => {
+          if (reqId !== this.playRequestId || this.audio.paused || this.currentTrack?.id !== t.id) return;
+          const ctrl = new AbortController();
+          this.prefetchAbortCtrl = ctrl;
+          try {
+            await this.preResolveNextInQueue(t.queueUid, reqId, ctrl.signal);
+            if (!ctrl.signal.aborted && !t.hasOfflineBlob && t.streamUrl && reqId === this.playRequestId && !this.audio.paused && this.currentTrack?.id === t.id) {
+              this.prefetchOfflineSilent(t);
+            }
+          } catch (_) {}
         }, 3000);
       }
     });
@@ -1155,6 +1163,58 @@ class NyxoApp {
     }
   }
 
+  cancelActivePrefetch() {
+    if (this.prefetchTimer) {
+      clearTimeout(this.prefetchTimer);
+      this.prefetchTimer = null;
+    }
+    if (this.searchPrefetchTimer) {
+      clearTimeout(this.searchPrefetchTimer);
+      this.searchPrefetchTimer = null;
+    }
+    if (this.prefetchAbortCtrl) {
+      try {
+        this.prefetchAbortCtrl.abort();
+      } catch (_) {}
+      this.prefetchAbortCtrl = null;
+    }
+  }
+
+  scheduleSearchPrefetch(items) {
+    if (!Array.isArray(items) || !items.length || this.offlineMode || !navigator.onLine) return;
+    if (this.isResolvingTrack || this.isPreparingTrack || this.isBuffering) return;
+    if (this.searchPrefetchTimer) {
+      clearTimeout(this.searchPrefetchTimer);
+      this.searchPrefetchTimer = null;
+    }
+    if (this.prefetchAbortCtrl) {
+      try {
+        this.prefetchAbortCtrl.abort();
+      } catch (_) {}
+      this.prefetchAbortCtrl = null;
+    }
+    const targets = items.slice(0, 2);
+    const ctrl = new AbortController();
+    this.prefetchAbortCtrl = ctrl;
+    this.searchPrefetchTimer = setTimeout(async () => {
+      this.searchPrefetchTimer = null;
+      for (const candidate of targets) {
+        if (ctrl.signal.aborted || this.offlineMode || !navigator.onLine) return;
+        if (this.isResolvingTrack || this.isPreparingTrack || this.isBuffering) return;
+        try {
+          const resolved = await this.catalog.preResolveTrack(candidate, { signal: ctrl.signal });
+          if (ctrl.signal.aborted) return;
+          if (resolved?.streamUrl) {
+            const idx = this.onlineResults.findIndex((r) => r.id === candidate.id);
+            if (idx >= 0) {
+              this.onlineResults[idx] = { ...this.onlineResults[idx], ...resolved };
+            }
+          }
+        } catch (_) {}
+      }
+    }, 120);
+  }
+
   async loadOnlineCatalog(query = "") {
     if (this.offlineMode) return;
     this.onlineLoading = true;
@@ -1176,7 +1236,9 @@ class NyxoApp {
       this.onlineResults = items;
       if (items.length && !this.offlineMode && navigator.onLine) {
         this.catalog.warmUpPools();
-        this.catalog.preResolveTrack(items[0]);
+        if (!this.isResolvingTrack && !this.isPreparingTrack && !this.isBuffering) {
+          this.scheduleSearchPrefetch(items);
+        }
       }
     } catch (err) {
       this.onlineError = err?.message || "No se pudo conectar al catalogo online.";
@@ -1560,10 +1622,7 @@ class NyxoApp {
       clearTimeout(this.blobWatchdog);
       this.blobWatchdog = null;
     }
-    if (this.prefetchTimer) {
-      clearTimeout(this.prefetchTimer);
-      this.prefetchTimer = null;
-    }
+    this.cancelActivePrefetch();
 
     let track = this.assignQueueUid(this.queue[idx]);
     this.queue[idx] = track;
@@ -1707,7 +1766,7 @@ class NyxoApp {
         this.updateMediaSession(track, autoPlay ? "buffering" : "paused");
         this.updateChrome();
         document.getElementById("durTime").textContent = initialCatalogDur > 0 ? fmtTime(initialCatalogDur) : "…";
-        document.getElementById("npDurTime").textContent = initialCatalogDur > 0 ? fmtTime(initialCatalogDur) : "Buscando…";
+        document.getElementById("npDurTime").textContent = initialCatalogDur > 0 ? fmtTime(initialCatalogDur) : "Conectando…";
         const [resolved] = await Promise.all([this.catalog.resolveFullTrack(track), fadeOutPromise]);
         if (playRequestId !== this.playRequestId) return;
         this.isResolvingTrack = false;
@@ -1779,11 +1838,11 @@ class NyxoApp {
     if (this.autoplay && !this.offlineMode && !track.isLive && this.queue.length - Math.max(0, this.queueIndex) <= 3) {
       this.fetchAutoplayMore(track);
     }
-    this.preResolveNextInQueue(expectedQueueUid, playRequestId);
   }
 
-  preResolveNextInQueue(currentQueueUid, expectedRequestId) {
+  async preResolveNextInQueue(currentQueueUid, expectedRequestId, signal = null) {
     if (this.offlineMode || !navigator.onLine || !this.queue.length || this.repeatMode === "one") return;
+    if (signal?.aborted || expectedRequestId !== this.playRequestId) return;
     const curIdx = this.findQueueIndexByUid(currentQueueUid);
     if (curIdx < 0) return;
     let nextIdx = curIdx + 1;
@@ -1796,30 +1855,28 @@ class NyxoApp {
     if (nextTrack.streamUrl && !nextTrack.isPreview && Number(nextTrack.duration || 0) >= 60) return;
     const nextUid = nextTrack.queueUid;
 
-    setTimeout(async () => {
-      if (expectedRequestId !== this.playRequestId || this.offlineMode || !navigator.onLine) return;
-      try {
-        if (await this.db.hasAudioBlob(nextTrack.id)) return;
-        const resolved = await this.catalog.preResolveTrack(nextTrack);
-        if (expectedRequestId !== this.playRequestId) return;
-        const targetIdx = this.findQueueIndexByUid(nextUid);
-        if (resolved?.streamUrl && targetIdx >= 0) {
-          const cur = this.queue[targetIdx];
-          this.queue[targetIdx] = {
-            ...cur,
-            ...resolved,
-            title: cur.title,
-            artist: cur.artist,
-            coverUrl: cur.coverUrl || resolved.coverUrl,
-            album: cur.album || resolved.album,
-            catalogDuration: cur.catalogDuration || cur.duration || resolved.duration || 0,
-            queueUid: nextUid,
-            isPreview: false,
-            isFullTrack: true,
-          };
-        }
-      } catch (_) {}
-    }, 350);
+    try {
+      if (await this.db.hasAudioBlob(nextTrack.id)) return;
+      if (signal?.aborted || expectedRequestId !== this.playRequestId || this.offlineMode || !navigator.onLine) return;
+      const resolved = await this.catalog.preResolveTrack(nextTrack, { signal });
+      if (signal?.aborted || expectedRequestId !== this.playRequestId) return;
+      const targetIdx = this.findQueueIndexByUid(nextUid);
+      if (resolved?.streamUrl && targetIdx >= 0) {
+        const cur = this.queue[targetIdx];
+        this.queue[targetIdx] = {
+          ...cur,
+          ...resolved,
+          title: cur.title,
+          artist: cur.artist,
+          coverUrl: cur.coverUrl || resolved.coverUrl,
+          album: cur.album || resolved.album,
+          catalogDuration: cur.catalogDuration || cur.duration || resolved.duration || 0,
+          queueUid: nextUid,
+          isPreview: false,
+          isFullTrack: true,
+        };
+      }
+    } catch (_) {}
   }
 
   async prefetchOfflineSilent(track) {
@@ -2524,7 +2581,7 @@ class NyxoApp {
       document.getElementById("heroArtist").textContent = t.artist;
 
       const modeText = this.isResolvingTrack
-        ? "● BUSCANDO..."
+        ? "● CARGANDO AUDIO..."
         : this.isBuffering
         ? "● CARGANDO AUDIO..."
         : t.isLive

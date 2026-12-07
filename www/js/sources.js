@@ -4,9 +4,10 @@
 // - iTunes / Deezer solo para metadatos exactos y portadas; resolucion automatica de audio completo (>60s) al reproducir/descargar
 
 const HTTP_TIMEOUT_MS = 3500;
-const STREAM_RESOLVE_TIMEOUT_MS = 5500;
 const SUGGEST_TIMEOUT_MS = 1500;
 const INSTANCE_COOLDOWN_MS = 90000;
+const STREAM_CACHE_TTL_MS = 30 * 60 * 1000;
+const INSTANCE_SCORE_STORAGE_KEY = "nyxo_instance_scores_v1";
 const MIN_FULL_DURATION_SEC = 60;
 const MOBILE_UA =
   "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
@@ -130,6 +131,22 @@ function setSessionCache(key, val) {
     if (!globalThis.sessionStorage) return;
     if (val) globalThis.sessionStorage.setItem(key, String(val));
     else globalThis.sessionStorage.removeItem(key);
+  } catch (_) {}
+}
+
+function getJsonLocalCache(key) {
+  try {
+    const raw = globalThis.localStorage?.getItem(key);
+    return raw ? JSON.parse(raw) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function setJsonLocalCache(key, obj) {
+  try {
+    if (!globalThis.localStorage) return;
+    globalThis.localStorage.setItem(key, JSON.stringify(obj));
   } catch (_) {}
 }
 
@@ -307,6 +324,34 @@ function createAbortError() {
     err.name = "AbortError";
     return err;
   }
+}
+
+function mergeAbortSignals(...signals) {
+  const valid = signals.filter(Boolean);
+  if (!valid.length) return { signal: null, cleanup: () => {} };
+  const ctrl = new AbortController();
+  const listeners = [];
+  const abortNow = () => {
+    if (!ctrl.signal.aborted) ctrl.abort();
+  };
+  for (const sig of valid) {
+    if (sig.aborted) {
+      abortNow();
+      return { signal: ctrl.signal, cleanup: () => {} };
+    }
+    sig.addEventListener("abort", abortNow, { once: true });
+    listeners.push([sig, abortNow]);
+  }
+  return {
+    signal: ctrl.signal,
+    cleanup: () => {
+      for (const [sig, fn] of listeners) {
+        try {
+          sig.removeEventListener("abort", fn);
+        } catch (_) {}
+      }
+    },
+  };
 }
 
 async function httpGetJson(url, params = {}, timeoutMs = HTTP_TIMEOUT_MS, extraHeaders = {}, externalSignal = null) {
@@ -507,6 +552,7 @@ export class NyxoCatalogService {
     this._fastestInvidious = getSessionCache("nyxo_fast_invidious");
     this._fastestPiped = getSessionCache("nyxo_fast_piped");
     this._deadInstances = new Map();
+    this._instanceScores = getJsonLocalCache(INSTANCE_SCORE_STORAGE_KEY) || {};
     this._poolsRefreshed = false;
     this._poolRefreshPromise = null;
   }
@@ -519,10 +565,10 @@ export class NyxoCatalogService {
         "_fastestInvidious",
         "nyxo_fast_invidious",
         async (host, signal) => {
-          const v = await httpGetJson(`${host}/api/v1/videos/1N4Dm2AIEzc`, {}, 4500, {}, signal);
+          const v = await httpGetJson(`${host}/api/v1/videos/1N4Dm2AIEzc`, {}, HTTP_TIMEOUT_MS, {}, signal);
           return Array.isArray(v?.adaptiveFormats) && v.adaptiveFormats.length ? host : null;
         },
-        6,
+        3,
         false
       ).catch(() => {});
     }
@@ -532,11 +578,11 @@ export class NyxoCatalogService {
         "_fastestPiped",
         "nyxo_fast_piped",
         async (host, signal) => {
-          const res = await httpGetJson(`${host}/search`, { q: "music", filter: "music_songs" }, 3000, {}, signal);
+          const res = await httpGetJson(`${host}/search`, { q: "music", filter: "music_songs" }, HTTP_TIMEOUT_MS, {}, signal);
           const items = Array.isArray(res) ? res : res?.items;
           return Array.isArray(items) && items.length ? host : null;
         },
-        6,
+        3,
         false
       ).catch(() => {});
     }
@@ -555,6 +601,7 @@ export class NyxoCatalogService {
   _markDead(host) {
     if (!host) return;
     this._deadInstances.set(host, Date.now() + INSTANCE_COOLDOWN_MS);
+    this._recordHostHealth(host, false, HTTP_TIMEOUT_MS, true, "search");
     if (this._fastestInvidious === host) {
       this._fastestInvidious = null;
       setSessionCache("nyxo_fast_invidious", null);
@@ -565,16 +612,65 @@ export class NyxoCatalogService {
     }
   }
 
+  _recordHostHealth(host, ok, elapsedMs = 0, markCooldown = true, role = "search") {
+    if (!host) return;
+    const scoreKey = `${role}:${host}`;
+    const prev = this._instanceScores[scoreKey] || { avgMs: 0, okCount: 0, failCount: 0, lastOkAt: 0, cooldownUntil: 0 };
+    const next = { ...prev };
+    if (ok) {
+      const sample = Math.max(40, Math.min(HTTP_TIMEOUT_MS, Math.round(elapsedMs || 800)));
+      next.avgMs = prev.avgMs > 0 ? Math.round(prev.avgMs * 0.4 + sample * 0.6) : sample;
+      next.okCount = Math.min(999, (prev.okCount || 0) + 1);
+      next.failCount = Math.max(0, Math.floor((prev.failCount || 0) * 0.5));
+      next.lastOkAt = Date.now();
+      next.cooldownUntil = 0;
+      if (role === "search") this._deadInstances.delete(host);
+    } else {
+      next.failCount = Math.min(50, (prev.failCount || 0) + 1);
+      if (markCooldown) {
+        next.cooldownUntil = Date.now() + INSTANCE_COOLDOWN_MS;
+        if (role === "search") this._deadInstances.set(host, next.cooldownUntil);
+      }
+    }
+    this._instanceScores[scoreKey] = next;
+    setJsonLocalCache(INSTANCE_SCORE_STORAGE_KEY, this._instanceScores);
+  }
+
+  _getHostRankScore(host, preferredHost = null, role = "search") {
+    const now = Date.now();
+    const st = this._instanceScores[`${role}:${host}`];
+    const isDeadSearch = role === "search" && this._isDead(host);
+    const inCooldown = isDeadSearch || (st?.cooldownUntil && st.cooldownUntil > now);
+    if (inCooldown) {
+      return 20000 + (st?.failCount || 1) * 1500;
+    }
+    let score = st?.okCount > 0 && st?.avgMs > 0 ? st.avgMs : 1800;
+    score += (st?.failCount || 0) * 550;
+    score -= Math.min(st?.okCount || 0, 6) * 75;
+    if (preferredHost && host === preferredHost) {
+      score -= 180;
+    }
+    return score;
+  }
+
+  _getRankedInstances(pool, preferredHost = null, role = "search") {
+    const unique = [...new Set((pool || []).filter(Boolean))];
+    return unique.sort((a, b) => this._getHostRankScore(a, preferredHost, role) - this._getHostRankScore(b, preferredHost, role));
+  }
+
   _refreshPoolsInBackground() {
     if (this._poolsRefreshed || this._poolRefreshPromise) return;
+    const isClearnetHttps = (uri) => {
+      const s = String(uri || "").replace(/\/$/, "");
+      return /^https:\/\/[a-z0-9.-]+$/i.test(s) && !/\.(onion|i2p|ygg)$/i.test(s) && !s.includes("-ygg.");
+    };
     this._poolRefreshPromise = Promise.allSettled([
       httpGetJson(INVIDIOUS_REGISTRY_URL, {}, HTTP_TIMEOUT_MS).then((list) => {
         if (!Array.isArray(list)) return;
         const fresh = list
-          .filter((row) => Array.isArray(row) && row[1]?.type === "https" && row[1]?.uri)
-          .sort((a, b) => Number(Boolean(b[1]?.api)) - Number(Boolean(a[1]?.api)))
+          .filter((row) => Array.isArray(row) && row[1]?.type === "https" && isClearnetHttps(row[1]?.uri) && row[1]?.api !== false)
           .map((row) => String(row[1].uri).replace(/\/$/, ""));
-        this._invidiousPool = [...new Set([...fresh, ...this._invidiousPool])];
+        this._invidiousPool = [...new Set([...this._invidiousPool, ...fresh])];
       }),
       httpGetJson(PIPED_UPTIME_SUMMARY_URL, {}, HTTP_TIMEOUT_MS).then((list) => {
         if (!Array.isArray(list)) return;
@@ -587,8 +683,8 @@ export class NyxoCatalogService {
               return "";
             }
           })
-          .filter(Boolean);
-        this._pipedPool = [...new Set([...fresh, ...this._pipedPool])];
+          .filter(isClearnetHttps);
+        this._pipedPool = [...new Set([...this._pipedPool, ...fresh])];
       }),
     ]).finally(() => {
       this._poolsRefreshed = true;
@@ -596,44 +692,38 @@ export class NyxoCatalogService {
     });
   }
 
-  async _racePool(pool, cacheProp, storageKey, workerFn, maxParallel = 8, markDeadOnFail = true) {
+  async _racePool(pool, cacheProp, storageKey, workerFn, maxParallel = 3, markDeadOnFail = true, externalSignal = null) {
+    if (externalSignal?.aborted) return null;
     this._refreshPoolsInBackground();
 
-    const cachedHost = this[cacheProp];
-    if (cachedHost && !this._isDead(cachedHost)) {
-      try {
-        const res = await workerFn(cachedHost, null);
-        if (res != null) return { host: cachedHost, data: res };
-      } catch (_) {
-        if (markDeadOnFail) this._markDead(cachedHost);
-      }
-    }
+    const preferred = this[cacheProp];
+    const ranked = this._getRankedInstances(pool, preferred, "search");
+    const active = ranked.filter((h) => !this._isDead(h));
+    const ordered = active.length ? active : ranked;
+    if (!ordered.length) return null;
 
-    let active = pool.filter((h) => h && h !== cachedHost && !this._isDead(h));
-    if (!active.length) {
-      for (const h of pool) this._deadInstances.delete(h);
-      active = pool.filter(Boolean);
-    }
-
-    const candidates = active.slice(0, maxParallel);
-    if (!candidates.length) return null;
-
+    const batchSize = Math.min(3, Math.max(2, Number(maxParallel) || 3));
+    const candidates = ordered.slice(0, batchSize);
     const raceCtrl = new AbortController();
+    const { signal: compositeSignal, cleanup } = mergeAbortSignals(raceCtrl.signal, externalSignal);
     let settled = false;
     try {
       const winner = await Promise.any(
         candidates.map(async (host) => {
+          const t0 = Date.now();
           try {
-            const data = await workerFn(host, raceCtrl.signal);
+            const data = await workerFn(host, compositeSignal);
             if (data == null) throw new Error("Empty result");
+            const elapsed = Date.now() - t0;
+            this._recordHostHealth(host, true, elapsed, false, "search");
             if (!settled) {
               settled = true;
               raceCtrl.abort();
             }
-            return { host, data };
+            return { host, data, elapsed };
           } catch (err) {
-            if (!settled && !raceCtrl.signal.aborted && markDeadOnFail) {
-              this._markDead(host);
+            if (!settled && !externalSignal?.aborted && err?.name !== "AbortError") {
+              this._recordHostHealth(host, false, Date.now() - t0, markDeadOnFail, "search");
             }
             throw err;
           }
@@ -644,6 +734,8 @@ export class NyxoCatalogService {
       return winner;
     } catch (_) {
       return null;
+    } finally {
+      cleanup();
     }
   }
 
@@ -667,9 +759,9 @@ export class NyxoCatalogService {
 
   // --- 1. Invidious (pool en paralelo + cache de instancia rapida + proxy audio local=true) ---
 
-  async searchInvidious(query = "", limit = 12) {
+  async searchInvidious(query = "", limit = 12, opts = {}) {
     const clean = query.trim();
-    if (!clean) return [];
+    if (!clean || opts?.signal?.aborted) return [];
     const winner = await this._racePool(
       this._invidiousPool,
       "_fastestInvidious",
@@ -678,7 +770,10 @@ export class NyxoCatalogService {
         const list = await httpGetJson(`${host}/api/v1/search`, { q: clean, type: "video" }, HTTP_TIMEOUT_MS, {}, signal);
         if (!Array.isArray(list) || !list.length) return null;
         return list;
-      }
+      },
+      opts?.maxParallel || 3,
+      true,
+      opts?.signal || null
     );
     if (!winner) return [];
 
@@ -722,9 +817,9 @@ export class NyxoCatalogService {
 
   // --- 2. Piped (pool en paralelo + cache de instancia rapida) ---
 
-  async searchPipedFast(query = "", limit = 12) {
+  async searchPipedFast(query = "", limit = 12, opts = {}) {
     const clean = query.trim();
-    if (!clean) return [];
+    if (!clean || opts?.signal?.aborted) return [];
     const winner = await this._racePool(
       this._pipedPool,
       "_fastestPiped",
@@ -734,7 +829,10 @@ export class NyxoCatalogService {
         const items = Array.isArray(res) ? res : res?.items;
         if (!Array.isArray(items) || !items.length) return null;
         return items;
-      }
+      },
+      opts?.maxParallel || 3,
+      true,
+      opts?.signal || null
     );
     if (!winner) return [];
 
@@ -777,7 +875,8 @@ export class NyxoCatalogService {
 
   async resolveYoutubeAudioUrl(videoId, opts = {}) {
     const vid = String(videoId || "").trim();
-    if (!vid) return null;
+    const externalSignal = opts?.signal || null;
+    if (!vid || externalSignal?.aborted) return null;
 
     const expectedDuration = Number(opts?.expectedDuration || 0);
     const hasExpected = expectedDuration >= MIN_FULL_DURATION_SEC;
@@ -793,31 +892,55 @@ export class NyxoCatalogService {
           return cached.info;
         }
       }
-      const inflight = this._inflightStreamResolves.get(vid);
-      if (inflight) return inflight;
+      if (!opts.isPrefetch) {
+        const inflight = this._inflightStreamResolves.get(vid);
+        if (inflight) return inflight;
+      }
     }
 
     const runResolve = async () => {
+      if (externalSignal?.aborted) return null;
+      this._refreshPoolsInBackground();
 
-    const resolveViaInvidious = () =>
-      this._racePool(
-        this._invidiousPool,
-        "_fastestInvidious",
-        "nyxo_fast_invidious",
-        async (host, signal) => {
+      const invRanked = this._getRankedInstances(this._invidiousPool, this._fastestInvidious, "stream");
+      const pipedRanked = this._getRankedInstances(this._pipedPool, this._fastestPiped, "stream");
+
+      const nowMs = Date.now();
+      const invHealthy = invRanked.filter((h) => !((this._instanceScores[`stream:${h}`]?.cooldownUntil || 0) > nowMs));
+      const pipedHealthy = pipedRanked.filter((h) => !((this._instanceScores[`stream:${h}`]?.cooldownUntil || 0) > nowMs));
+
+      const invTop = (invHealthy.length ? invHealthy : invRanked).slice(0, 2);
+      const pipedTop = (pipedHealthy.length ? pipedHealthy : pipedRanked).slice(0, 1);
+
+      // Pool controlado de 2 a 3 instancias simultaneas (Invidious + Piped) ordenadas por latencia de stream
+      const tasks = [
+        ...invTop.map((host) => ({ type: "invidious", host })),
+        ...pipedTop.map((host) => ({ type: "piped", host })),
+      ].slice(0, 3);
+      if (!tasks.length) return null;
+
+      const raceCtrl = new AbortController();
+      const { signal: workerSignal, cleanup } = mergeAbortSignals(raceCtrl.signal, externalSignal);
+      let settled = false;
+
+      const probeInvidiousHost = async (host) => {
+        const t0 = Date.now();
+        try {
           const video = await httpGetJson(
             `${host}/api/v1/videos/${encodeURIComponent(vid)}`,
             {},
-            STREAM_RESOLVE_TIMEOUT_MS,
+            HTTP_TIMEOUT_MS,
             {},
-            signal
+            workerSignal
           );
           const adaptive = (video?.adaptiveFormats || []).filter(
             (f) => String(f.type || "").startsWith("audio/") && (f.url || f.itag)
           );
           const dur = Number(video?.lengthSeconds || 0);
-          if (dur > 0 && dur < MIN_FULL_DURATION_SEC) return null;
-          if (hasExpected && (!dur || Math.abs(dur - expectedDuration) > MAX_DURATION_DIFF_SEC)) return null;
+          if (dur > 0 && dur < MIN_FULL_DURATION_SEC) throw new Error("Too short");
+          if (hasExpected && (!dur || Math.abs(dur - expectedDuration) > MAX_DURATION_DIFF_SEC)) {
+            throw new Error("Duration mismatch");
+          }
 
           const itagOrder = [140, 139, 251, 250, 249];
           const rankedAdaptive = [...adaptive].sort((a, b) => {
@@ -842,40 +965,50 @@ export class NyxoCatalogService {
               if (!candidateUrl || seenUrls.has(candidateUrl)) continue;
               seenUrls.add(candidateUrl);
               candidates.push(candidateUrl);
-              if (candidates.length >= 5) break;
+              if (candidates.length >= 3) break;
             }
-            if (candidates.length >= 5) break;
+            if (candidates.length >= 3) break;
           }
 
           for (const url of candidates) {
-            if (signal?.aborted) return null;
-            if (await probeAudioStreamUrl(url, 3200, signal)) {
+            if (workerSignal?.aborted) throw createAbortError();
+            if (await probeAudioStreamUrl(url, 2200, workerSignal)) {
+              this._recordHostHealth(host, true, Date.now() - t0, false, "stream");
+              this._fastestInvidious = host;
+              setSessionCache("nyxo_fast_invidious", host);
+              if (!settled) {
+                settled = true;
+                raceCtrl.abort();
+              }
               return { url, duration: dur, source: "invidious", host };
             }
           }
-          return null;
-        },
-        6,
-        false
-      ).then((w) => (w?.data?.url ? w.data : null));
+          throw new Error("No playable invidious candidate");
+        } catch (err) {
+          if (!settled && !externalSignal?.aborted && err?.name !== "AbortError") {
+            const isDeadCode = /HTTP 40[13]|Timeout|fetch|network/i.test(String(err?.message || ""));
+            this._recordHostHealth(host, false, Date.now() - t0, isDeadCode, "stream");
+          }
+          throw err;
+        }
+      };
 
-    const resolveViaPiped = () =>
-      this._racePool(
-        this._pipedPool,
-        "_fastestPiped",
-        "nyxo_fast_piped",
-        async (host, signal) => {
+      const probePipedHost = async (host) => {
+        const t0 = Date.now();
+        try {
           const streamData = await httpGetJson(
             `${host}/streams/${encodeURIComponent(vid)}`,
             {},
-            STREAM_RESOLVE_TIMEOUT_MS,
+            HTTP_TIMEOUT_MS,
             {},
-            signal
+            workerSignal
           );
           const audioList = (streamData?.audioStreams || []).filter((a) => a.url && Number(a.bitrate || 0) > 0);
           const dur = Number(streamData?.duration || 0);
-          if (!audioList.length || (dur > 0 && dur < MIN_FULL_DURATION_SEC)) return null;
-          if (hasExpected && (!dur || Math.abs(dur - expectedDuration) > MAX_DURATION_DIFF_SEC)) return null;
+          if (!audioList.length || (dur > 0 && dur < MIN_FULL_DURATION_SEC)) throw new Error("Empty or short");
+          if (hasExpected && (!dur || Math.abs(dur - expectedDuration) > MAX_DURATION_DIFF_SEC)) {
+            throw new Error("Duration mismatch");
+          }
           audioList.sort((a, b) => {
             const aM4a = String(a.mimeType || "").includes("mp4") ? 1 : 0;
             const bM4a = String(b.mimeType || "").includes("mp4") ? 1 : 0;
@@ -883,48 +1016,45 @@ export class NyxoCatalogService {
             return Number(b.bitrate || 0) - Number(a.bitrate || 0);
           });
           for (const a of audioList.slice(0, 2)) {
-            if (signal?.aborted) return null;
-            if (await probeAudioStreamUrl(a.url, 3200, signal)) {
+            if (workerSignal?.aborted) throw createAbortError();
+            if (await probeAudioStreamUrl(a.url, 2200, workerSignal)) {
+              this._recordHostHealth(host, true, Date.now() - t0, false, "stream");
+              this._fastestPiped = host;
+              setSessionCache("nyxo_fast_piped", host);
+              if (!settled) {
+                settled = true;
+                raceCtrl.abort();
+              }
               return { url: a.url, duration: dur, source: "piped", host };
             }
           }
-          return null;
-        },
-        6,
-        false
-      ).then((w) => (w?.data?.url ? w.data : null));
+          throw new Error("No playable piped candidate");
+        } catch (err) {
+          if (!settled && !externalSignal?.aborted && err?.name !== "AbortError") {
+            const isDeadCode = /HTTP (40[13]|500)|Timeout|fetch|network/i.test(String(err?.message || ""));
+            this._recordHostHealth(host, false, Date.now() - t0, isDeadCode, "stream");
+          }
+          throw err;
+        }
+      };
 
-    const raceBoth = async () => {
       try {
-        return await Promise.any([
-          resolveViaInvidious().then((d) => {
-            if (!d?.url) throw new Error("inv empty");
-            return d;
-          }),
-          resolveViaPiped().then((d) => {
-            if (!d?.url) throw new Error("piped empty");
-            return d;
-          }),
-        ]);
+        const winner = await Promise.any(
+          tasks.map((t) => (t.type === "invidious" ? probeInvidiousHost(t.host) : probePipedHost(t.host)))
+        );
+        if (winner?.url) {
+          this._streamUrlCache.set(vid, { exp: Date.now() + STREAM_CACHE_TTL_MS, info: winner });
+          return winner;
+        }
+        return null;
       } catch (_) {
         return null;
+      } finally {
+        cleanup();
       }
     };
 
-    let winner = await raceBoth();
-    // Si hubo un pico transitorio de latencia en el primer intento, reintentar una vez con Invidious
-    if (!winner?.url) {
-      winner = await resolveViaInvidious();
-    }
-    if (winner?.url) {
-      this._streamUrlCache.set(vid, { exp: Date.now() + 25 * 60 * 1000, info: winner });
-      return winner;
-    }
-
-    return null;
-    };
-
-    if (opts.verifyFormats) {
+    if (opts.verifyFormats || opts.isPrefetch) {
       return runResolve();
     }
     const job = runResolve().finally(() => {
@@ -1179,19 +1309,22 @@ export class NyxoCatalogService {
 
   // --- Resolucion automatica de pista completa (>60s) al reproducir / descargar ---
 
-  async preResolveTrack(track) {
+  async preResolveTrack(track, opts = {}) {
     if (!track || track.isLive || track.hasOfflineBlob || track.source === "local") return null;
+    if (opts?.signal?.aborted) return null;
     try {
-      return await this.resolveFullTrack(track);
+      return await this.resolveFullTrack(track, { ...opts, isPrefetch: true });
     } catch (_) {
       return null;
     }
   }
 
-  async resolveFullTrack(track) {
+  async resolveFullTrack(track, opts = {}) {
     if (!track || track.isLive || track.hasOfflineBlob || track.source === "local") {
       return track;
     }
+    const externalSignal = opts?.signal || null;
+    if (externalSignal?.aborted) return null;
 
     const excludedSet = new Set((track._excludeVideoIds || []).filter(Boolean));
     const refDur = Number(
@@ -1216,8 +1349,8 @@ export class NyxoCatalogService {
       }
     }
 
-    if (skipCache) {
-      return this._resolveFullTrackImpl(track);
+    if (skipCache || opts?.isPrefetch) {
+      return this._resolveFullTrackImpl(track, opts);
     }
 
     const existingPromise = this._inflightResolves.get(track.id);
@@ -1225,7 +1358,7 @@ export class NyxoCatalogService {
       return existingPromise;
     }
 
-    const job = this._resolveFullTrackImpl(track).finally(() => {
+    const job = this._resolveFullTrackImpl(track, opts).finally(() => {
       if (this._inflightResolves.get(track.id) === job) {
         this._inflightResolves.delete(track.id);
       }
@@ -1234,7 +1367,10 @@ export class NyxoCatalogService {
     return job;
   }
 
-  async _resolveFullTrackImpl(track) {
+  async _resolveFullTrackImpl(track, opts = {}) {
+    const externalSignal = opts?.signal || null;
+    if (externalSignal?.aborted) return null;
+    const isPrefetch = Boolean(opts?.isPrefetch);
     const verifyFormats = Boolean(track._verifyFormats);
     const excludedSet = new Set((track._excludeVideoIds || []).filter(Boolean));
     const refDur = Number(
@@ -1257,7 +1393,10 @@ export class NyxoCatalogService {
         verifyFormats,
         expectedDuration: refDur,
         knownVideoDuration: Number(track.duration || 0),
+        signal: externalSignal,
+        isPrefetch,
       });
+      if (externalSignal?.aborted) return null;
       if (info?.url) {
         const finalDur = Number(info.duration || track.duration || 0);
         const durOk = !hasRefDur || (finalDur >= MIN_FULL_DURATION_SEC && Math.abs(finalDur - refDur) <= MAX_DURATION_DIFF_SEC);
@@ -1272,7 +1411,7 @@ export class NyxoCatalogService {
             isPreview: false,
             isFullTrack: true,
           };
-          this._resolvedTrackCache.set(track.id, { exp: Date.now() + 20 * 60 * 1000, patch });
+          this._resolvedTrackCache.set(track.id, { exp: Date.now() + STREAM_CACHE_TTL_MS, patch });
           return { ...track, ...patch };
         }
         this._streamUrlCache.delete(vid);
@@ -1289,7 +1428,7 @@ export class NyxoCatalogService {
       return track;
     }
 
-    // 3. Resolver via "artista + titulo" (y album si aplica) solo en canales oficiales / duracion exacta <= 15s
+    // 3. Evaluacion en una sola pasada + carrera paralela sin consultas extra si ya hay candidato valido
     const primaryArtist = String(track.artist || "")
       .replace(/\(.*?\)/g, "")
       .split(/,|&|feat\.|ft\.| x /i)[0]
@@ -1319,32 +1458,32 @@ export class NyxoCatalogService {
     const titleTokens = getQueryTokens(cleanTitle);
     const artistTokens = hasArtist ? getQueryTokens(primaryArtist).filter((t) => t.length >= 3) : [];
 
-    const resolveBatch = async (list, q) => {
-      const filtered = (list || []).filter((c) => {
-        if (c.videoId && excludedSet.has(c.videoId)) return false;
+    const resolveBatch = async (list, q, batchSignal) => {
+      // Una sola pasada evaluando titulo, artista, anti-remix, canal oficial y duracion (±15s)
+      const ranked = [];
+      for (const c of list || []) {
+        if (!c || (c.videoId && excludedSet.has(c.videoId))) continue;
         const cDur = Number(c.duration || 0);
-        if (cDur < MIN_FULL_DURATION_SEC) return false;
-        if (hasRefDur && Math.abs(cDur - refDur) > MAX_DURATION_DIFF_SEC) return false;
-        if (!wantsAltered && isAlteredVersion(c)) return false;
+        if (cDur < MIN_FULL_DURATION_SEC) continue;
+        if (hasRefDur && Math.abs(cDur - refDur) > MAX_DURATION_DIFF_SEC) continue;
+        if (!wantsAltered && isAlteredVersion(c)) continue;
         const candHay = normalizeText(`${c.rawTitle || ""} ${c.title || ""} ${c.artist || ""} ${c.rawChannel || ""}`);
-        if (titleTokens.length && !titleTokens.some((tok) => candHay.includes(tok))) return false;
-        if (artistTokens.length && !artistTokens.some((tok) => candHay.includes(tok))) return false;
-        return true;
-      });
-      const valid = filtered
-        .map((c) => {
-          let sc = scoreTrackRelevance(c, q);
-          if (isOfficialMusicResult(c, primaryArtist)) sc += 120;
-          if (hasRefDur) {
-            const diff = Math.abs(Number(c.duration || 0) - refDur);
-            sc += Math.max(0, 30 - diff * 2);
-          }
-          return { c, sc };
-        })
-        .sort((a, b) => b.sc - a.sc)
-        .map((x) => x.c);
+        if (titleTokens.length && !titleTokens.some((tok) => candHay.includes(tok))) continue;
+        if (artistTokens.length && !artistTokens.some((tok) => candHay.includes(tok))) continue;
 
-      for (const cand of valid.slice(0, 4)) {
+        let sc = scoreTrackRelevance(c, q);
+        if (isOfficialMusicResult(c, primaryArtist)) sc += 120;
+        if (hasRefDur) {
+          const diff = Math.abs(cDur - refDur);
+          sc += Math.max(0, 30 - diff * 2);
+        }
+        ranked.push({ c, sc });
+      }
+      if (!ranked.length) throw new Error("No official candidate");
+      ranked.sort((a, b) => b.sc - a.sc);
+
+      for (const { c: cand } of ranked.slice(0, 2)) {
+        if (batchSignal?.aborted) throw createAbortError();
         let finalStreamUrl = cand.streamUrl;
         let finalDuration = Number(cand.duration || 0);
         if (!finalStreamUrl && cand.videoId) {
@@ -1352,6 +1491,8 @@ export class NyxoCatalogService {
             verifyFormats,
             expectedDuration: refDur,
             knownVideoDuration: Number(cand.duration || 0),
+            signal: batchSignal,
+            isPrefetch,
           });
           finalStreamUrl = info?.url || "";
           if (info?.duration >= MIN_FULL_DURATION_SEC) finalDuration = Number(info.duration);
@@ -1377,7 +1518,7 @@ export class NyxoCatalogService {
             isPreview: false,
             isFullTrack: true,
           };
-          this._resolvedTrackCache.set(track.id, { exp: Date.now() + 20 * 60 * 1000, patch });
+          this._resolvedTrackCache.set(track.id, { exp: Date.now() + STREAM_CACHE_TTL_MS, patch });
           return { ...track, ...patch };
         }
       }
@@ -1385,17 +1526,25 @@ export class NyxoCatalogService {
     };
 
     for (const q of queries) {
+      if (externalSignal?.aborted) return null;
+      const queryCtrl = new AbortController();
+      const { signal: qSignal, cleanup } = mergeAbortSignals(queryCtrl.signal, externalSignal);
       try {
         const racers = [
-          this.searchPipedFast(q, 8).then((list) => resolveBatch(list, q)),
-          this.searchInvidious(q, 8).then((list) => resolveBatch(list, q)),
+          this.searchPipedFast(q, 8, { signal: qSignal, maxParallel: 2 }).then((list) => resolveBatch(list, q, qSignal)),
+          this.searchInvidious(q, 8, { signal: qSignal, maxParallel: 2 }).then((list) => resolveBatch(list, q, qSignal)),
         ];
         // No usar remixes de Audius como respaldo para canciones comerciales de catalogo
         if (!isCommercialCatalog) {
-          racers.push(this.searchAudius(q, "Todos", 6).then((list) => resolveBatch(list, q)));
+          racers.push(this.searchAudius(q, "Todos", 6).then((list) => resolveBatch(list, q, qSignal)));
         }
-        return await Promise.any(racers);
-      } catch (_) {}
+        const won = await Promise.any(racers);
+        queryCtrl.abort();
+        return won;
+      } catch (_) {
+      } finally {
+        cleanup();
+      }
     }
 
     return null;
