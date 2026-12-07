@@ -4,6 +4,7 @@
 // - iTunes / Deezer solo para metadatos exactos y portadas; resolucion automatica de audio completo (>60s) al reproducir/descargar
 
 const HTTP_TIMEOUT_MS = 3500;
+const STREAM_RESOLVE_TIMEOUT_MS = 5500;
 const SUGGEST_TIMEOUT_MS = 1500;
 const INSTANCE_COOLDOWN_MS = 90000;
 const MIN_FULL_DURATION_SEC = 60;
@@ -55,7 +56,10 @@ const RADIO_HOSTS = [
 ];
 
 const ALTERED_VERSION_RE =
-  /\b(remix|rework|bootleg|mashup|karaoke|instrumental|8d|slowed|sped\s*up|reverb|cover|tributo|nightcore|432\s*hz|live|en\s+vivo|ao\s+vivo|concierto|acustico|acoustic|pitched|bass\s*boosted)\b/i;
+  /\b(remix|rework|bootleg|mashup|edit|tiktok|dj|bass\s*boosted|8d|slowed|sped\s*up|nightcore|cover|tributo|tribute|live|en\s+vivo|ao\s+vivo|concierto|karaoke|reverb|instrumental|acustico|acoustic|pitched|432\s*hz)\b/i;
+const OFFICIAL_CHANNEL_HINT_RE =
+  /(-\s*topic\b|vevo\b|\boficial\b|\bofficial\b|\bofficial\s*audio\b|\baudio\s*oficial\b)/i;
+const MAX_DURATION_DIFF_SEC = 15;
 const NOISY_TAGS_RE =
   /\s*[\(\[](?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video|visualizer)|video\s*oficial|audio\s*oficial|letra(?:\s*\/\s*lyrics)?|lyrics?|hd|4k|remastered|visualizer|feat\.?[^\)\]]*|ft\.?[^\)\]]*)[\)\]]/gi;
 const TRAILING_YT_NOISE_RE = /\s*(?:-|–|—|\|)?\s*(?:official\s*(?:music\s*)?(?:video|audio)|video\s*oficial|audio\s*oficial|video\s*letra|video|lyrics?)$/i;
@@ -135,8 +139,34 @@ export function hasAlteredQueryIntent(query) {
 
 export function isAlteredVersion(track) {
   if (!track) return false;
-  const hay = normalizeText(`${track.rawTitle || ""} ${track.title || ""} ${track.artist || ""}`);
+  const hay = normalizeText(
+    `${track.rawTitle || ""} ${track.title || ""} ${track.artist || ""} ${track.rawChannel || ""}`
+  );
   return ALTERED_VERSION_RE.test(hay);
+}
+
+export function isOfficialMusicResult(track, artistHint = "") {
+  if (!track) return false;
+  const ch = String(track.rawChannel || "");
+  const raw = String(track.rawTitle || "");
+  if (OFFICIAL_CHANNEL_HINT_RE.test(ch) || /\b(official\s*audio|audio\s*oficial)\b/i.test(raw)) {
+    return true;
+  }
+  if (track.isVerifiedChannel) return true;
+  if (artistHint) {
+    const chNorm = normalizeText(ch.replace(/\s*-\s*topic$/i, "").replace(/vevo$/i, ""));
+    const artNorm = normalizeText(artistHint);
+    const chTight = chNorm.replace(/\s+/g, "");
+    const artTight = artNorm.replace(/\s+/g, "");
+    if (
+      chTight &&
+      artTight &&
+      (chNorm === artNorm || chNorm.includes(artNorm) || artNorm.includes(chNorm) || chTight.includes(artTight))
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function resolveAudiusMeta(rawTitle, uploader, isVerified, queryHint = "") {
@@ -216,7 +246,7 @@ export function scoreTrackRelevance(track, query) {
   const tokens = getQueryTokens(query);
 
   let score = 0;
-  if (tNorm === qNorm) score += 150;
+  if (tNorm === qNorm) score += 140;
   else if (tNorm.startsWith(qNorm)) score += 95;
   else if (tNorm.includes(qNorm)) score += 65;
   else if (combined.includes(qNorm)) score += 45;
@@ -231,15 +261,26 @@ export function scoreTrackRelevance(track, query) {
   }
 
   if (!hasAlteredQueryIntent(query) && isAlteredVersion(track)) {
-    score -= 220;
+    score -= 240;
   }
 
-  // Priorizar siempre pistas completas (>60s) sobre previews de 30s (iTunes/Deezer)
+  if (isOfficialMusicResult(track, track.artist)) {
+    score += 55;
+  }
+  if (track.isOfficialCatalogMatch) {
+    score += 95 + Math.round(Number(track.catalogPriority || 0) * 0.75);
+  }
+
   if (track.isPreview || track.source === "itunes" || track.source === "deezer") {
-    score -= 45;
+    score += Number(track.catalogPriority || 0);
   } else if (isFull) {
-    score += 75;
-    if (track.source === "piped" || track.source === "invidious") score += 20;
+    if (track.source === "piped" || track.source === "invidious") {
+      score += 70;
+    } else if (track.source === "audius") {
+      score += track.isVerifiedChannel ? 30 : -15;
+    } else {
+      score += 35;
+    }
   }
 
   return score;
@@ -365,6 +406,29 @@ export async function downloadBlobWithFallback(url, timeoutMs = 25000) {
   }
 }
 
+export function buildInvidiousStreamUrls(host, vid, fmt) {
+  const urls = [];
+  const baseHost = String(host || "").replace(/\/$/, "");
+  const rawUrl = String(fmt?.url || "").trim();
+  if (rawUrl && baseHost) {
+    try {
+      const u = new URL(rawUrl);
+      if (u.origin === baseHost) {
+        urls.push(rawUrl);
+      } else if (u.pathname) {
+        const sep = u.search.includes("?") ? "&" : "?";
+        urls.push(`${baseHost}${u.pathname}${u.search}${sep}host=${encodeURIComponent(u.hostname)}`);
+      }
+    } catch (_) {}
+  }
+  if (baseHost && vid && fmt?.itag) {
+    urls.push(
+      `${baseHost}/latest_version?id=${encodeURIComponent(vid)}&itag=${encodeURIComponent(fmt.itag)}&local=true`
+    );
+  }
+  return urls;
+}
+
 export async function probeAudioStreamUrl(url, timeoutMs = 2800, externalSignal = null) {
   if (!url) return false;
   if (externalSignal?.aborted) return false;
@@ -436,6 +500,7 @@ export class NyxoCatalogService {
     this._streamUrlCache = new Map();
     this._resolvedTrackCache = new Map();
     this._inflightResolves = new Map();
+    this._inflightStreamResolves = new Map();
 
     this._invidiousPool = [...DEFAULT_INVIDIOUS_INSTANCES];
     this._pipedPool = [...DEFAULT_PIPED_INSTANCES];
@@ -454,7 +519,7 @@ export class NyxoCatalogService {
         "_fastestInvidious",
         "nyxo_fast_invidious",
         async (host, signal) => {
-          const v = await httpGetJson(`${host}/api/v1/videos/1N4Dm2AIEzc`, {}, 3000, {}, signal);
+          const v = await httpGetJson(`${host}/api/v1/videos/1N4Dm2AIEzc`, {}, 4500, {}, signal);
           return Array.isArray(v?.adaptiveFormats) && v.adaptiveFormats.length ? host : null;
         },
         6,
@@ -635,6 +700,8 @@ export class NyxoCatalogService {
         title,
         artist,
         rawTitle,
+        rawChannel: String(item.author || ""),
+        isVerifiedChannel: Boolean(item.authorVerified),
         album: "Completa · Invidious",
         genre: "Musica",
         duration: dur,
@@ -686,6 +753,8 @@ export class NyxoCatalogService {
         title,
         artist,
         rawTitle,
+        rawChannel: String(it.uploaderName || ""),
+        isVerifiedChannel: Boolean(it.uploaderVerified),
         album: "Completa · Piped",
         genre: "Musica",
         duration: dur,
@@ -710,53 +779,47 @@ export class NyxoCatalogService {
     const vid = String(videoId || "").trim();
     if (!vid) return null;
 
+    const expectedDuration = Number(opts?.expectedDuration || 0);
+    const hasExpected = expectedDuration >= MIN_FULL_DURATION_SEC;
+
     if (!opts.verifyFormats) {
       const cached = this._streamUrlCache.get(vid);
-      if (cached && cached.exp > Date.now()) return cached.info;
-
-      // Camino rapido (<1s): usar instancia Invidious precalentada y verificar itag=140 con sonda Range 0-1
-      const fastHost = this._fastestInvidious;
-      if (fastHost && !this._isDead(fastHost)) {
-        const fastUrl = `${fastHost}/latest_version?id=${encodeURIComponent(vid)}&itag=140&local=true`;
-        if (await probeAudioStreamUrl(fastUrl, 2400)) {
-          const info = {
-            url: fastUrl,
-            duration: 0,
-            source: "invidious",
-            host: fastHost,
-          };
-          this._streamUrlCache.set(vid, { exp: Date.now() + 25 * 60 * 1000, info });
-          return info;
+      if (cached && cached.exp > Date.now()) {
+        const cDur = Number(cached.info?.duration || 0);
+        if (hasExpected && (!cDur || Math.abs(cDur - expectedDuration) > MAX_DURATION_DIFF_SEC)) {
+          // Invalidar automaticamente URL en cache cuya duracion no coincide con la del catalogo
+          this._streamUrlCache.delete(vid);
+        } else {
+          return cached.info;
         }
       }
+      const inflight = this._inflightStreamResolves.get(vid);
+      if (inflight) return inflight;
     }
 
-    // Camino detallado / fallback: consultar /api/v1/videos (itag 140/139/251/18) o Piped /streams sin marcar host muerto por un video puntual
-    const invWinner = await this._racePool(
-      this._invidiousPool,
-      "_fastestInvidious",
-      "nyxo_fast_invidious",
-      async (host, signal) => {
-        const video = await httpGetJson(`${host}/api/v1/videos/${encodeURIComponent(vid)}`, {}, HTTP_TIMEOUT_MS, {}, signal);
-        const adaptive = (video?.adaptiveFormats || []).filter(
-          (f) => String(f.type || "").startsWith("audio/") && f.itag
-        );
-        const dur = Number(video?.lengthSeconds || 0);
-        if (dur > 0 && dur < MIN_FULL_DURATION_SEC) return null;
+    const runResolve = async () => {
 
-        if (adaptive.length) {
-          adaptive.sort((a, b) => {
-            const aMp4 = String(a.type || "").includes("audio/mp4") ? 1 : 0;
-            const bMp4 = String(b.type || "").includes("audio/mp4") ? 1 : 0;
-            if (aMp4 !== bMp4) return bMp4 - aMp4;
-            const aPref = Number(a.itag) === 140 ? 1 : 0;
-            const bPref = Number(b.itag) === 140 ? 1 : 0;
-            if (aPref !== bPref) return bPref - aPref;
-            return Number(b.bitrate || 0) - Number(a.bitrate || 0);
-          });
-          const itagOrder = [140, 251, 139, 250, 249];
-          const seenItags = new Set();
-          const candidates = [];
+    const resolveViaInvidious = () =>
+      this._racePool(
+        this._invidiousPool,
+        "_fastestInvidious",
+        "nyxo_fast_invidious",
+        async (host, signal) => {
+          const video = await httpGetJson(
+            `${host}/api/v1/videos/${encodeURIComponent(vid)}`,
+            {},
+            STREAM_RESOLVE_TIMEOUT_MS,
+            {},
+            signal
+          );
+          const adaptive = (video?.adaptiveFormats || []).filter(
+            (f) => String(f.type || "").startsWith("audio/") && (f.url || f.itag)
+          );
+          const dur = Number(video?.lengthSeconds || 0);
+          if (dur > 0 && dur < MIN_FULL_DURATION_SEC) return null;
+          if (hasExpected && (!dur || Math.abs(dur - expectedDuration) > MAX_DURATION_DIFF_SEC)) return null;
+
+          const itagOrder = [140, 139, 251, 250, 249];
           const rankedAdaptive = [...adaptive].sort((a, b) => {
             const ai = itagOrder.indexOf(Number(a.itag));
             const bi = itagOrder.indexOf(Number(b.itag));
@@ -765,74 +828,112 @@ export class NyxoCatalogService {
               if (bi === -1) return -1;
               return ai - bi;
             }
+            const aMp4 = String(a.type || "").includes("audio/mp4") ? 1 : 0;
+            const bMp4 = String(b.type || "").includes("audio/mp4") ? 1 : 0;
+            if (aMp4 !== bMp4) return bMp4 - aMp4;
             return Number(b.bitrate || 0) - Number(a.bitrate || 0);
           });
+
+          const seenUrls = new Set();
+          const candidates = [];
           for (const fmt of [...rankedAdaptive, ...(video?.formatStreams || [])]) {
-            const key = String(fmt?.itag || "");
-            if (!key || seenItags.has(key)) continue;
-            seenItags.add(key);
-            candidates.push(`${host}/latest_version?id=${encodeURIComponent(vid)}&itag=${encodeURIComponent(key)}&local=true`);
-            if (candidates.length >= 4) break;
+            if (!fmt?.itag && !fmt?.url) continue;
+            for (const candidateUrl of buildInvidiousStreamUrls(host, vid, fmt)) {
+              if (!candidateUrl || seenUrls.has(candidateUrl)) continue;
+              seenUrls.add(candidateUrl);
+              candidates.push(candidateUrl);
+              if (candidates.length >= 5) break;
+            }
+            if (candidates.length >= 5) break;
           }
+
           for (const url of candidates) {
             if (signal?.aborted) return null;
-            if (await probeAudioStreamUrl(url, 2600, signal)) {
+            if (await probeAudioStreamUrl(url, 3200, signal)) {
               return { url, duration: dur, source: "invidious", host };
             }
           }
-          this._markDead(host);
           return null;
-        }
+        },
+        6,
+        false
+      ).then((w) => (w?.data?.url ? w.data : null));
 
-        const fallbackFmt = (video?.formatStreams || []).find((f) => f.itag);
-        if (fallbackFmt) {
-          const url = `${host}/latest_version?id=${encodeURIComponent(vid)}&itag=${encodeURIComponent(fallbackFmt.itag)}&local=true`;
-          if (await probeAudioStreamUrl(url, 2600, signal)) {
-            return { url, duration: dur, source: "invidious", host };
+    const resolveViaPiped = () =>
+      this._racePool(
+        this._pipedPool,
+        "_fastestPiped",
+        "nyxo_fast_piped",
+        async (host, signal) => {
+          const streamData = await httpGetJson(
+            `${host}/streams/${encodeURIComponent(vid)}`,
+            {},
+            STREAM_RESOLVE_TIMEOUT_MS,
+            {},
+            signal
+          );
+          const audioList = (streamData?.audioStreams || []).filter((a) => a.url && Number(a.bitrate || 0) > 0);
+          const dur = Number(streamData?.duration || 0);
+          if (!audioList.length || (dur > 0 && dur < MIN_FULL_DURATION_SEC)) return null;
+          if (hasExpected && (!dur || Math.abs(dur - expectedDuration) > MAX_DURATION_DIFF_SEC)) return null;
+          audioList.sort((a, b) => {
+            const aM4a = String(a.mimeType || "").includes("mp4") ? 1 : 0;
+            const bM4a = String(b.mimeType || "").includes("mp4") ? 1 : 0;
+            if (aM4a !== bM4a) return bM4a - aM4a;
+            return Number(b.bitrate || 0) - Number(a.bitrate || 0);
+          });
+          for (const a of audioList.slice(0, 2)) {
+            if (signal?.aborted) return null;
+            if (await probeAudioStreamUrl(a.url, 3200, signal)) {
+              return { url: a.url, duration: dur, source: "piped", host };
+            }
           }
-        }
+          return null;
+        },
+        6,
+        false
+      ).then((w) => (w?.data?.url ? w.data : null));
+
+    const raceBoth = async () => {
+      try {
+        return await Promise.any([
+          resolveViaInvidious().then((d) => {
+            if (!d?.url) throw new Error("inv empty");
+            return d;
+          }),
+          resolveViaPiped().then((d) => {
+            if (!d?.url) throw new Error("piped empty");
+            return d;
+          }),
+        ]);
+      } catch (_) {
         return null;
-      },
-      6,
-      false
-    );
-    if (invWinner?.data?.url) {
-      this._streamUrlCache.set(vid, { exp: Date.now() + 25 * 60 * 1000, info: invWinner.data });
-      return invWinner.data;
+      }
+    };
+
+    let winner = await raceBoth();
+    // Si hubo un pico transitorio de latencia en el primer intento, reintentar una vez con Invidious
+    if (!winner?.url) {
+      winner = await resolveViaInvidious();
     }
-
-    const pipedWinner = await this._racePool(
-      this._pipedPool,
-      "_fastestPiped",
-      "nyxo_fast_piped",
-      async (host, signal) => {
-        const streamData = await httpGetJson(`${host}/streams/${encodeURIComponent(vid)}`, {}, HTTP_TIMEOUT_MS, {}, signal);
-        const audioList = (streamData?.audioStreams || []).filter((a) => a.url && Number(a.bitrate || 0) > 0);
-        const dur = Number(streamData?.duration || 0);
-        if (!audioList.length || (dur > 0 && dur < MIN_FULL_DURATION_SEC)) return null;
-        audioList.sort((a, b) => {
-          const aM4a = String(a.mimeType || "").includes("mp4") ? 1 : 0;
-          const bM4a = String(b.mimeType || "").includes("mp4") ? 1 : 0;
-          if (aM4a !== bM4a) return bM4a - aM4a;
-          return Number(b.bitrate || 0) - Number(a.bitrate || 0);
-        });
-        for (const a of audioList.slice(0, 2)) {
-          if (signal?.aborted) return null;
-          if (await probeAudioStreamUrl(a.url, 2600, signal)) {
-            return { url: a.url, duration: dur, source: "piped", host };
-          }
-        }
-        return null;
-      },
-      6,
-      false
-    );
-    if (pipedWinner?.data?.url) {
-      this._streamUrlCache.set(vid, { exp: Date.now() + 25 * 60 * 1000, info: pipedWinner.data });
-      return pipedWinner.data;
+    if (winner?.url) {
+      this._streamUrlCache.set(vid, { exp: Date.now() + 25 * 60 * 1000, info: winner });
+      return winner;
     }
 
     return null;
+    };
+
+    if (opts.verifyFormats) {
+      return runResolve();
+    }
+    const job = runResolve().finally(() => {
+      if (this._inflightStreamResolves.get(vid) === job) {
+        this._inflightStreamResolves.delete(vid);
+      }
+    });
+    this._inflightStreamResolves.set(vid, job);
+    return job;
   }
 
   invalidateStreamCache(track) {
@@ -936,6 +1037,8 @@ export class NyxoCatalogService {
       title,
       artist,
       rawTitle: String(item.title || ""),
+      rawChannel: uploader,
+      isVerifiedChannel: Boolean(user.is_verified),
       album: "Audius · Completa",
       genre: item.genre || "",
       duration: dur,
@@ -1090,9 +1193,31 @@ export class NyxoCatalogService {
       return track;
     }
 
-    const cached = this._resolvedTrackCache.get(track.id);
-    if (cached && cached.exp > Date.now()) {
-      return { ...track, ...cached.patch, isPreview: false, isFullTrack: true };
+    const excludedSet = new Set((track._excludeVideoIds || []).filter(Boolean));
+    const refDur = Number(
+      track.catalogDuration ||
+        (Number(track.duration) >= MIN_FULL_DURATION_SEC ? track.duration : 0) ||
+        0
+    );
+    const skipCache = Boolean(track._verifyFormats || excludedSet.size > 0);
+    if (!skipCache) {
+      const cached = this._resolvedTrackCache.get(track.id);
+      if (cached && cached.exp > Date.now()) {
+        const cachedDur = Number(cached.patch?.duration || 0);
+        const durBad =
+          refDur >= MIN_FULL_DURATION_SEC &&
+          (!cachedDur || Math.abs(cachedDur - refDur) > MAX_DURATION_DIFF_SEC);
+        if (durBad) {
+          this._resolvedTrackCache.delete(track.id);
+          if (cached.patch?.videoId) this._streamUrlCache.delete(cached.patch.videoId);
+        } else {
+          return { ...track, ...cached.patch, isPreview: false, isFullTrack: true };
+        }
+      }
+    }
+
+    if (skipCache) {
+      return this._resolveFullTrackImpl(track);
     }
 
     const existingPromise = this._inflightResolves.get(track.id);
@@ -1111,27 +1236,52 @@ export class NyxoCatalogService {
 
   async _resolveFullTrackImpl(track) {
     const verifyFormats = Boolean(track._verifyFormats);
-    // 1. Si ya tenemos videoId (Piped/Invidious), resolver su stream de audio directo
+    const excludedSet = new Set((track._excludeVideoIds || []).filter(Boolean));
+    const refDur = Number(
+      track.catalogDuration ||
+        (Number(track.duration) >= MIN_FULL_DURATION_SEC ? track.duration : 0) ||
+        0
+    );
+    const hasRefDur = refDur >= MIN_FULL_DURATION_SEC;
+    const isCommercialCatalog = Boolean(
+      track.source === "itunes" ||
+        track.source === "deezer" ||
+        track.isPreview ||
+        (hasRefDur && track.source !== "audius" && track.source !== "archive")
+    );
+
+    // 1. Si ya tenemos videoId valido (Piped/Invidious) y no esta excluido, resolver stream validando duracion
     const vid = track.videoId || (String(track.id || "").startsWith("yt:") ? track.id.slice(3) : "");
-    if (vid && (!track.streamUrl || track.source === "invidious" || track.source === "piped")) {
-      const info = await this.resolveYoutubeAudioUrl(vid, { verifyFormats });
+    if (vid && !excludedSet.has(vid) && (!track.streamUrl || track.source === "invidious" || track.source === "piped")) {
+      const info = await this.resolveYoutubeAudioUrl(vid, {
+        verifyFormats,
+        expectedDuration: refDur,
+        knownVideoDuration: Number(track.duration || 0),
+      });
       if (info?.url) {
-        const patch = {
-          videoId: vid,
-          streamUrl: info.url,
-          duration: Number(track.duration) >= MIN_FULL_DURATION_SEC ? track.duration : Number(info.duration || track.duration || 0),
-          source: info.source || track.source,
-          album: String(track.album || "Completa").replace(/\s*·\s*Preview 30s/i, " · Completa"),
-          isPreview: false,
-          isFullTrack: true,
-        };
-        this._resolvedTrackCache.set(track.id, { exp: Date.now() + 20 * 60 * 1000, patch });
-        return { ...track, ...patch };
+        const finalDur = Number(info.duration || track.duration || 0);
+        const durOk = !hasRefDur || (finalDur >= MIN_FULL_DURATION_SEC && Math.abs(finalDur - refDur) <= MAX_DURATION_DIFF_SEC);
+        if (durOk) {
+          const patch = {
+            videoId: vid,
+            streamUrl: info.url,
+            duration: finalDur >= MIN_FULL_DURATION_SEC ? finalDur : refDur,
+            catalogDuration: refDur || finalDur,
+            source: info.source || track.source,
+            album: String(track.album || "Completa").replace(/\s*·\s*Preview 30s/i, " · Completa"),
+            isPreview: false,
+            isFullTrack: true,
+          };
+          this._resolvedTrackCache.set(track.id, { exp: Date.now() + 20 * 60 * 1000, patch });
+          return { ...track, ...patch };
+        }
+        this._streamUrlCache.delete(vid);
       }
     }
 
-    // 2. Ya es pista completa directa (ej. Audius / Archive >= 60s)
+    // 2. Ya es pista completa directa (ej. Audius / Archive >= 60s) no comercial ni excluida
     if (
+      !isCommercialCatalog &&
       track.streamUrl &&
       !track.isPreview &&
       (Number(track.duration || 0) >= MIN_FULL_DURATION_SEC || track.source === "audius" || track.source === "archive")
@@ -1139,53 +1289,88 @@ export class NyxoCatalogService {
       return track;
     }
 
-    // 3. Pista de metadatos (iTunes / Deezer) o preview <= 60s: buscar "artista + cancion" priorizando la primera fuente rapida
+    // 3. Resolver via "artista + titulo" (y album si aplica) solo en canales oficiales / duracion exacta <= 15s
     const primaryArtist = String(track.artist || "")
       .replace(/\(.*?\)/g, "")
       .split(/,|&|feat\.|ft\.| x /i)[0]
       .trim();
+    const hasArtist = Boolean(primaryArtist && !["artista", "nyxo", "artistas"].includes(primaryArtist.toLowerCase()));
     const cleanTitle = stripTitleVariants(track.title);
-    const queries = [
-      primaryArtist && !["artista", "nyxo", "artistas"].includes(primaryArtist.toLowerCase())
-        ? `${primaryArtist} ${cleanTitle}`
-        : cleanTitle,
-    ];
-    if (cleanTitle && queries[0] !== cleanTitle) queries.push(cleanTitle);
+    const rawAlbum = String(track.album || "")
+      .replace(/\s*·\s*(Completa|Preview 30s)$/i, "")
+      .trim();
+    const cleanAlbum =
+      rawAlbum &&
+      !/cat[aá]logo oficial|audius|piped|invidious|single|completa/i.test(rawAlbum) &&
+      normalizeText(rawAlbum) !== normalizeText(cleanTitle)
+        ? rawAlbum
+        : "";
+
+    const queries = [];
+    const pushQ = (q) => {
+      const cq = String(q || "").replace(/\s+/g, " ").trim();
+      if (cq && !queries.includes(cq)) queries.push(cq);
+    };
+    pushQ(hasArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle);
+    if (cleanAlbum) pushQ(hasArtist ? `${primaryArtist} ${cleanTitle} ${cleanAlbum}` : `${cleanTitle} ${cleanAlbum}`);
+    pushQ(hasArtist ? `${primaryArtist} ${cleanTitle} Official Audio` : `${cleanTitle} Official Audio`);
 
     const wantsAltered = hasAlteredQueryIntent(track.title);
     const titleTokens = getQueryTokens(cleanTitle);
+    const artistTokens = hasArtist ? getQueryTokens(primaryArtist).filter((t) => t.length >= 3) : [];
 
     const resolveBatch = async (list, q) => {
       const filtered = (list || []).filter((c) => {
-        if (Number(c.duration || 0) < MIN_FULL_DURATION_SEC) return false;
+        if (c.videoId && excludedSet.has(c.videoId)) return false;
+        const cDur = Number(c.duration || 0);
+        if (cDur < MIN_FULL_DURATION_SEC) return false;
+        if (hasRefDur && Math.abs(cDur - refDur) > MAX_DURATION_DIFF_SEC) return false;
         if (!wantsAltered && isAlteredVersion(c)) return false;
-        if (titleTokens.length) {
-          const candHay = normalizeText(`${c.rawTitle || ""} ${c.title || ""} ${c.artist || ""}`);
-          if (!titleTokens.some((tok) => candHay.includes(tok))) return false;
-        }
+        const candHay = normalizeText(`${c.rawTitle || ""} ${c.title || ""} ${c.artist || ""} ${c.rawChannel || ""}`);
+        if (titleTokens.length && !titleTokens.some((tok) => candHay.includes(tok))) return false;
+        if (artistTokens.length && !artistTokens.some((tok) => candHay.includes(tok))) return false;
         return true;
       });
       const valid = filtered
-        .map((c) => ({ c, sc: scoreTrackRelevance(c, q) }))
+        .map((c) => {
+          let sc = scoreTrackRelevance(c, q);
+          if (isOfficialMusicResult(c, primaryArtist)) sc += 120;
+          if (hasRefDur) {
+            const diff = Math.abs(Number(c.duration || 0) - refDur);
+            sc += Math.max(0, 30 - diff * 2);
+          }
+          return { c, sc };
+        })
         .sort((a, b) => b.sc - a.sc)
         .map((x) => x.c);
-      for (const cand of valid.slice(0, 3)) {
+
+      for (const cand of valid.slice(0, 4)) {
         let finalStreamUrl = cand.streamUrl;
-        let finalDuration = cand.duration;
+        let finalDuration = Number(cand.duration || 0);
         if (!finalStreamUrl && cand.videoId) {
-          const info = await this.resolveYoutubeAudioUrl(cand.videoId, { verifyFormats });
+          const info = await this.resolveYoutubeAudioUrl(cand.videoId, {
+            verifyFormats,
+            expectedDuration: refDur,
+            knownVideoDuration: Number(cand.duration || 0),
+          });
           finalStreamUrl = info?.url || "";
-          if (!finalDuration && info?.duration) finalDuration = info.duration;
+          if (info?.duration >= MIN_FULL_DURATION_SEC) finalDuration = Number(info.duration);
+        }
+        const durMatches = !hasRefDur || (finalDuration >= MIN_FULL_DURATION_SEC && Math.abs(finalDuration - refDur) <= MAX_DURATION_DIFF_SEC);
+        if (!durMatches) {
+          if (cand.videoId) this._streamUrlCache.delete(cand.videoId);
+          continue;
         }
         if (finalStreamUrl && (finalDuration === 0 || finalDuration >= MIN_FULL_DURATION_SEC)) {
-          // Conservar SIEMPRE titulo, artista y caratula originales del resultado (sin sobreescribir con titulo crudo del stream)
+          // Conservar SIEMPRE titulo, artista y caratula originales del resultado
           const patch = {
             title: track.title,
             artist: track.artist,
             coverUrl: track.coverUrl || cand.coverUrl,
             videoId: cand.videoId || track.videoId || "",
             streamUrl: finalStreamUrl,
-            duration: finalDuration || track.duration,
+            duration: finalDuration || refDur || track.duration,
+            catalogDuration: refDur || finalDuration,
             source: cand.source,
             remoteId: cand.remoteId || cand.videoId || track.remoteId,
             album: track.album && !/preview/i.test(track.album) ? `${track.album} · Completa` : "Completa",
@@ -1201,19 +1386,22 @@ export class NyxoCatalogService {
 
     for (const q of queries) {
       try {
-        // Carrera paralela: resuelve en cuanto la primera fuente (Piped, Invidious o Audius) obtenga stream completo > 60s
-        return await Promise.any([
-          this.searchPipedFast(q, 6).then((list) => resolveBatch(list, q)),
-          this.searchInvidious(q, 6).then((list) => resolveBatch(list, q)),
-          this.searchAudius(q, "Todos", 6).then((list) => resolveBatch(list, q)),
-        ]);
+        const racers = [
+          this.searchPipedFast(q, 8).then((list) => resolveBatch(list, q)),
+          this.searchInvidious(q, 8).then((list) => resolveBatch(list, q)),
+        ];
+        // No usar remixes de Audius como respaldo para canciones comerciales de catalogo
+        if (!isCommercialCatalog) {
+          racers.push(this.searchAudius(q, "Todos", 6).then((list) => resolveBatch(list, q)));
+        }
+        return await Promise.any(racers);
       } catch (_) {}
     }
 
     return null;
   }
 
-  // --- Buscador Hibrido Unificado (Pool paralelo Piped/Invidious + Audius + Metadatos oficiales) ---
+  // --- Buscador Hibrido Unificado (alineado con sugerencias + canales oficiales) ---
 
   async searchMix(query = "", genre = "Todos", limit = 24) {
     const clean = query.trim();
@@ -1243,26 +1431,49 @@ export class NyxoCatalogService {
     const it = itRes.status === "fulfilled" ? itRes.value : [];
     const arch = archRes.status === "fulfilled" ? archRes.value : [];
 
-    // Construir mapa de metadatos oficiales (titulo exacto + artista + portada) para enriquecer pistas completas
-    const officialMeta = [...dz, ...it];
+    const wantsAltered = hasAlteredQueryIntent(clean);
     const getArtistSig = (artist) => getQueryTokens(artist)[0] || normalizeText(artist);
+
+    // Priorizar metadatos oficiales alineados con getLiveSuggestions (Deezer + iTunes)
+    const rawOfficial = [...dz, ...it];
+    const cleanOfficial = wantsAltered ? rawOfficial : rawOfficial.filter((t) => !isAlteredVersion(t));
+    const officialSeen = new Set();
+    const officialRanked = (cleanOfficial.length ? cleanOfficial : rawOfficial)
+      .map((m) => ({ m, sc: scoreTrackRelevance(m, clean) }))
+      .sort((a, b) => b.sc - a.sc)
+      .map((x) => x.m)
+      .filter((m) => {
+        const k = `${normalizeText(stripTitleVariants(m.title))}::${getArtistSig(m.artist)}`;
+        if (officialSeen.has(k)) return false;
+        officialSeen.add(k);
+        return true;
+      })
+      .map((m, idx) => ({
+        ...m,
+        catalogDuration: m.duration || 0,
+        catalogPriority: Math.max(25, 115 - idx * 14),
+      }));
+
     const findMatchingOfficial = (fullTrack) => {
       const ft = normalizeText(stripTitleVariants(fullTrack.title));
       const faTokens = getQueryTokens(fullTrack.artist);
       if (!ft || !faTokens.length) return null;
-      return officialMeta.find((m) => {
+      return officialRanked.find((m) => {
         const mt = normalizeText(stripTitleVariants(m.title));
         const maTokens = getQueryTokens(m.artist);
         if (!mt || !maTokens.length) return false;
         const titleMatches = ft === mt || ft.includes(mt) || mt.includes(ft);
         if (!titleMatches) return false;
         const artistMatches = maTokens.some((tok) => tok.length >= 3 && faTokens.includes(tok));
-        return artistMatches;
+        if (!artistMatches) return false;
+        if (m.duration >= MIN_FULL_DURATION_SEC && fullTrack.duration >= MIN_FULL_DURATION_SEC) {
+          if (Math.abs(fullTrack.duration - m.duration) > MAX_DURATION_DIFF_SEC) return false;
+        }
+        return true;
       });
     };
 
-    const wantsAltered = hasAlteredQueryIntent(clean);
-    const fullPoolRaw = [...pip, ...inv, ...aud, ...arch];
+    const fullPoolRaw = [...pip, ...inv, ...(officialRanked.length && !wantsAltered ? aud.filter((t) => t.isVerifiedChannel) : aud), ...arch];
     const fullPoolClean = wantsAltered ? fullPoolRaw : fullPoolRaw.filter((t) => !isAlteredVersion(t));
     const fullPool = (fullPoolClean.length ? fullPoolClean : fullPoolRaw).map((t) => {
       const off = findMatchingOfficial(t);
@@ -1273,6 +1484,9 @@ export class NyxoCatalogService {
           artist: off.artist,
           coverUrl: off.coverUrl || t.coverUrl,
           album: off.album ? `${off.album} · Completa` : "Completa",
+          catalogDuration: off.duration || t.duration,
+          catalogPriority: off.catalogPriority,
+          isOfficialCatalogMatch: true,
           isFullTrack: true,
           isPreview: false,
         };
@@ -1281,7 +1495,7 @@ export class NyxoCatalogService {
     });
 
     const hasFullMatches = fullPool.length > 0;
-    const rawCombined = hasFullMatches ? [...fullPool, ...officialMeta] : [...officialMeta];
+    const rawCombined = hasFullMatches ? [...officialRanked, ...fullPool] : [...officialRanked];
     const cleanCombined = wantsAltered ? rawCombined : rawCombined.filter((t) => !isAlteredVersion(t));
     const allCandidates = cleanCombined.length ? cleanCombined : rawCombined;
 
@@ -1290,7 +1504,7 @@ export class NyxoCatalogService {
       .map((t) => ({ track: t, score: scoreTrackRelevance(t, clean) }))
       .filter(({ track, score }) => {
         if (tokens.length < 2) return true;
-        if (track.isPreview) return !hasFullMatches && score >= -15;
+        if (track.isPreview) return score >= 40 || !hasFullMatches;
         return score >= 35;
       })
       .sort((a, b) => b.score - a.score);
@@ -1314,14 +1528,10 @@ export class NyxoCatalogService {
             title: prev.title || track.title,
             artist: prev.artist || track.artist,
             coverUrl: prev.coverUrl || track.coverUrl,
+            catalogDuration: prev.catalogDuration || track.catalogDuration || track.duration,
           };
           seenIds.add(track.id);
         }
-        continue;
-      }
-
-      // Evitar dejar previews sueltos si ya hay pistas completas del mismo titulo exacto
-      if (track.isPreview && merged.some((m) => m.isFullTrack && normalizeText(stripTitleVariants(m.title)) === baseTitle)) {
         continue;
       }
 

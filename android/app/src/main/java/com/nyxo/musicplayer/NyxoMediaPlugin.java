@@ -93,6 +93,16 @@ public class NyxoMediaPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    private static double safeDurationSec(double v) {
+        if (!Double.isFinite(v) || v <= 0.0 || v > 43200.0) return 0.0;
+        return v;
+    }
+
+    private static double safePositionSec(double v) {
+        if (!Double.isFinite(v) || v < 0.0 || v > 43200.0) return 0.0;
+        return v;
+    }
+
     @PluginMethod
     public void updatePlaybackState(PluginCall call) {
         NyxoMediaService.PlaybackSnapshot snap = new NyxoMediaService.PlaybackSnapshot();
@@ -101,8 +111,8 @@ public class NyxoMediaPlugin extends Plugin {
         snap.artist = call.getString("artist", "Offline & Online");
         snap.album = call.getString("album", "Nyxo");
         snap.artworkUrl = call.getString("artworkUrl", "");
-        snap.durationSec = call.getDouble("duration", 0.0);
-        snap.positionSec = call.getDouble("position", 0.0);
+        snap.durationSec = safeDurationSec(call.getDouble("duration", 0.0));
+        snap.positionSec = safePositionSec(call.getDouble("position", 0.0));
         snap.isLive = Boolean.TRUE.equals(call.getBoolean("isLive", false));
         snap.hasTrack = Boolean.TRUE.equals(call.getBoolean("hasTrack", true));
 
@@ -133,8 +143,8 @@ public class NyxoMediaPlugin extends Plugin {
     @PluginMethod
     public void updatePosition(PluginCall call) {
         String mediaId = call.getString("mediaId", "");
-        double position = call.getDouble("position", 0.0);
-        double duration = call.getDouble("duration", 0.0);
+        double position = safePositionSec(call.getDouble("position", 0.0));
+        double duration = safeDurationSec(call.getDouble("duration", 0.0));
         boolean isPlaying = Boolean.TRUE.equals(call.getBoolean("isPlaying", false));
         String playbackState = call.getString("playbackState", "");
 

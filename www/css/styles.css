@@ -1,13 +1,15 @@
 :root {
-  --bg-obsidian: #050609;
-  --bg-deep: #090b10;
-  --glass-fill: rgba(20, 24, 34, 0.56);
-  --glass-fill-strong: rgba(14, 17, 25, 0.84);
-  --glass-border: rgba(235, 246, 255, 0.16);
-  --glass-border-bright: rgba(124, 232, 247, 0.48);
+  --bg-obsidian: #000000;
+  --bg-deep: #000000;
+  --glass-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.065) 0%, rgba(8, 10, 14, 0.9) 100%);
+  --glass-fill-fixed: linear-gradient(180deg, rgba(255, 255, 255, 0.11) 0%, rgba(10, 12, 16, 0.82) 100%);
+  --glass-fill-strong: rgba(8, 10, 14, 0.94);
+  --glass-border: rgba(255, 255, 255, 0.16);
+  --glass-specular: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  --glass-border-bright: rgba(124, 232, 247, 0.56);
   --text-primary: #ffffff;
-  --text-secondary: #b6c0d2;
-  --text-muted: #7a8498;
+  --text-secondary: #c4cee0;
+  --text-muted: #8b96ab;
   --nyxo-cyan: #7ce8f7;
   --nyxo-lavender: #b5a4f8;
   --nyxo-gradient: linear-gradient(135deg, #74e8f5 0%, #9bc7fa 52%, #b5a4f8 100%);
@@ -48,34 +50,46 @@ body {
   display: none !important;
 }
 
-/* Fondo negro obsidiana con sutil aura cian-lavanda Nyxo */
+/* Fondo negro puro AMOLED (#000000) con micro brillo especular superior */
 .nyxo-backdrop {
   position: fixed;
   inset: 0;
   z-index: 0;
-  background: radial-gradient(circle at 14% 8%, rgba(116, 232, 245, 0.08), transparent 46%),
-    radial-gradient(circle at 86% 12%, rgba(181, 164, 248, 0.08), transparent 48%),
-    linear-gradient(160deg, #080a0f 0%, #040507 100%);
+  background: radial-gradient(circle at 18% 0%, rgba(116, 232, 245, 0.055), transparent 42%),
+    radial-gradient(circle at 84% 0%, rgba(181, 164, 248, 0.055), transparent 44%),
+    #000000;
   pointer-events: none;
 }
 
-/* Vidrio Liquido Oscuro */
+/* Liquid Glass simulado sin backdrop-filter para contenedores generales y scroll 60fps */
 .glass-panel {
   background: var(--glass-fill);
-  backdrop-filter: blur(18px) saturate(135%);
-  -webkit-backdrop-filter: blur(18px) saturate(135%);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   border: 1px solid var(--glass-border);
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  box-shadow: var(--glass-specular);
   border-radius: var(--radius-panel);
 }
 
 .glass-pill {
-  background: rgba(24, 29, 40, 0.72);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.1) 0%, rgba(12, 14, 19, 0.86) 100%);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border: 1px solid var(--glass-border);
   border-radius: 999px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.15);
+  box-shadow: var(--glass-specular);
+}
+
+/* Solo 2-3 superficies flotantes fijas usan blur(8px) saturate(140%) sin animar backdrop-filter */
+.topbar .search-pill,
+.player-bar,
+.mobile-bottom-nav,
+.sidebar {
+  background: var(--glass-fill-fixed);
+  backdrop-filter: blur(8px) saturate(140%);
+  -webkit-backdrop-filter: blur(8px) saturate(140%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-specular);
 }
 
 .glass-circle-btn {
@@ -382,7 +396,6 @@ body {
   gap: 8px;
   height: 44px;
   padding: 0 14px;
-  transition: border-color 0.16s ease;
 }
 
 .search-pill.is-searching {
@@ -436,8 +449,9 @@ body {
   top: 50px;
   left: 0;
   right: 0;
-  background: rgba(12, 15, 22, 0.96);
-  border: 1px solid rgba(124, 232, 247, 0.32);
+  background: linear-gradient(180deg, rgba(16, 19, 26, 0.98) 0%, rgba(5, 6, 9, 0.99) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: var(--glass-specular);
   border-radius: 16px;
   padding: 6px;
   z-index: 60;
@@ -573,10 +587,14 @@ body {
   gap: 10px;
   padding: 8px 10px;
   border-radius: 14px;
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.065) 0%, rgba(255, 255, 255, 0.02) 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   cursor: pointer;
   transition: transform 0.14s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.14s ease;
+  will-change: transform, opacity;
 }
 
 .track-row:active {
@@ -584,13 +602,14 @@ body {
 }
 
 .track-row:hover {
-  background: rgba(195, 232, 255, 0.08);
-  border-color: rgba(215, 232, 255, 0.25);
+  background: linear-gradient(180deg, rgba(195, 232, 255, 0.11) 0%, rgba(255, 255, 255, 0.03) 100%);
+  border-color: rgba(215, 232, 255, 0.32);
 }
 
 .track-row.active {
-  background: rgba(124, 232, 247, 0.13);
-  border-color: rgba(124, 232, 247, 0.52);
+  background: linear-gradient(180deg, rgba(124, 232, 247, 0.18) 0%, rgba(124, 232, 247, 0.06) 100%);
+  border-color: rgba(124, 232, 247, 0.56);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
 }
 
 .row-idx {
@@ -759,9 +778,9 @@ body {
   height: 196px;
   padding: 10px;
   border-radius: 26px;
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.09) 0%, rgba(12, 14, 18, 0.85) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
 }
 
 .hero-cover-glass img {
@@ -1040,7 +1059,7 @@ body {
   position: fixed;
   inset: 0;
   z-index: 100;
-  background: rgba(4, 5, 8, 0.72);
+  background: rgba(0, 0, 0, 0.78);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1050,7 +1069,9 @@ body {
 .modal-card {
   width: 100%;
   max-width: 380px;
-  background: #0e1118;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.08) 0%, rgba(10, 12, 16, 0.96) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
   padding: 16px;
 }
 
@@ -1267,31 +1288,37 @@ body {
 
 /* ========================================================
    MODO LIGERO AUTOMATICO ANDROID / CAPACITOR / ANDROID TV
-   Desactiva backdrop-filter y sombras pesadas para fluidez 60fps
+   Negro puro AMOLED #000000 + Liquid Glass de alto rendimiento (60fps)
+   Solo las superficies flotantes fijas mantienen blur(8px) saturate(140%)
    ======================================================== */
 .android-lite .nyxo-backdrop {
-  background: linear-gradient(165deg, #07090e 0%, #040507 100%);
+  background: #000000;
 }
 
-.android-lite .glass-panel {
-  background: rgba(16, 20, 29, 0.94);
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-  box-shadow: none !important;
-}
-
-.android-lite .glass-pill {
-  background: rgba(22, 27, 38, 0.95);
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-  box-shadow: none !important;
-}
-
-.android-lite .hero-cover-glass,
+.android-lite .content-panel,
 .android-lite .modal-card,
 .android-lite .suggest-dropdown,
 .android-lite .toast-banner {
-  box-shadow: none !important;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.06) 0%, rgba(7, 8, 12, 0.94) 100%);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.android-lite .topbar .search-pill,
+.android-lite .player-bar,
+.android-lite .mobile-bottom-nav,
+.android-lite .sidebar {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.1) 0%, rgba(10, 12, 16, 0.84) 100%);
+  backdrop-filter: blur(8px) saturate(140%);
+  -webkit-backdrop-filter: blur(8px) saturate(140%);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.android-lite .hero-cover-glass {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22) !important;
 }
 
 .android-lite .nyxo-range::-webkit-slider-thumb {
@@ -1299,7 +1326,7 @@ body {
 }
 
 .android-lite .modal-overlay {
-  background: rgba(4, 5, 8, 0.86);
+  background: rgba(0, 0, 0, 0.88);
 }
 
 /* ========================================================

@@ -1,6 +1,8 @@
 package com.nyxo.musicplayer;
 
+import android.content.Intent;
 import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
 import android.media.AudioManager;
 import android.os.Bundle;
 import android.view.View;
@@ -24,6 +26,14 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        configureSystemBarsAndInsets();
+        configureAudioWebView();
+    }
+
+    @Override
     public void onStart() {
         super.onStart();
         configureSystemBarsAndInsets();
@@ -38,25 +48,29 @@ public class MainActivity extends BridgeActivity {
     }
 
     private void configureSystemBarsAndInsets() {
-        int bgObsidian = Color.parseColor("#050609");
+        int pureBlack = Color.BLACK;
         try {
             WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
-            getWindow().setStatusBarColor(bgObsidian);
-            getWindow().setNavigationBarColor(bgObsidian);
+            getWindow().setBackgroundDrawable(new ColorDrawable(pureBlack));
+            getWindow().setStatusBarColor(pureBlack);
+            getWindow().setNavigationBarColor(pureBlack);
             View decor = getWindow().getDecorView();
-            decor.setBackgroundColor(bgObsidian);
+            decor.setBackgroundColor(pureBlack);
             WindowInsetsControllerCompat controller = new WindowInsetsControllerCompat(getWindow(), decor);
             controller.setAppearanceLightStatusBars(false);
             controller.setAppearanceLightNavigationBars(false);
         } catch (Throwable ignored) {}
 
         WebView webView = this.bridge != null ? this.bridge.getWebView() : null;
+        if (webView != null) {
+            webView.setBackgroundColor(pureBlack);
+        }
         View container = (webView != null && webView.getParent() instanceof View)
             ? (View) webView.getParent()
             : findViewById(android.R.id.content);
         if (container == null) return;
 
-        container.setBackgroundColor(bgObsidian);
+        container.setBackgroundColor(pureBlack);
         ViewCompat.setOnApplyWindowInsetsListener(container, (v, windowInsets) -> {
             Insets safeInsets = windowInsets.getInsets(
                 WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
@@ -73,6 +87,8 @@ public class MainActivity extends BridgeActivity {
         if (this.bridge == null) return;
         WebView webView = this.bridge.getWebView();
         if (webView == null) return;
+        webView.setBackgroundColor(Color.BLACK);
+        webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
         WebSettings settings = webView.getSettings();
         settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);

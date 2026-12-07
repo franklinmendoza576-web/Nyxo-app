@@ -169,17 +169,23 @@ public class NyxoMediaService extends Service {
         }
 
         if (ACTION_NEXT.equals(action)) {
-            if (!isForeground && isActivePlaybackState(latestSnapshot)) {
-                promoteForeground();
-            }
+            latestSnapshot.isPlaying = false;
+            latestSnapshot.playbackState = "buffering";
+            latestSnapshot.positionSec = 0.0;
+            syncWakeLock(true);
+            refreshMediaStateAndNotification();
+            promoteForeground();
             NyxoMediaPlugin.dispatchMediaEvent("next", null);
             return START_STICKY;
         }
 
         if (ACTION_PREV.equals(action)) {
-            if (!isForeground && isActivePlaybackState(latestSnapshot)) {
-                promoteForeground();
-            }
+            latestSnapshot.isPlaying = false;
+            latestSnapshot.playbackState = "buffering";
+            latestSnapshot.positionSec = 0.0;
+            syncWakeLock(true);
+            refreshMediaStateAndNotification();
+            promoteForeground();
             NyxoMediaPlugin.dispatchMediaEvent("previous", null);
             return START_STICKY;
         }
@@ -211,9 +217,17 @@ public class NyxoMediaService extends Service {
             // Descartar actualizaciones de posicion atrasadas de una pista anterior
             return;
         }
-        boolean durationChanged = durationSec > 0 && Math.abs(durationSec - snap.durationSec) >= 1.0;
-        snap.positionSec = Math.max(0.0, positionSec);
-        if (durationSec > 0) snap.durationSec = durationSec;
+        boolean durationChanged =
+            Double.isFinite(durationSec) &&
+            durationSec > 0.0 &&
+            durationSec <= 43200.0 &&
+            Math.abs(durationSec - snap.durationSec) >= 1.0;
+        if (Double.isFinite(positionSec) && positionSec >= 0.0 && positionSec <= 43200.0) {
+            snap.positionSec = positionSec;
+        }
+        if (Double.isFinite(durationSec) && durationSec > 0.0 && durationSec <= 43200.0) {
+            snap.durationSec = durationSec;
+        }
         if (playbackState != null && !playbackState.trim().isEmpty()) {
             snap.playbackState = playbackState.trim().toLowerCase();
             snap.isPlaying = "playing".equals(snap.playbackState);
@@ -290,11 +304,23 @@ public class NyxoMediaService extends Service {
 
                 @Override
                 public void onSkipToNext() {
+                    latestSnapshot.isPlaying = false;
+                    latestSnapshot.playbackState = "buffering";
+                    latestSnapshot.positionSec = 0.0;
+                    syncWakeLock(true);
+                    refreshMediaStateAndNotification();
+                    promoteForeground();
                     NyxoMediaPlugin.dispatchMediaEvent("next", null);
                 }
 
                 @Override
                 public void onSkipToPrevious() {
+                    latestSnapshot.isPlaying = false;
+                    latestSnapshot.playbackState = "buffering";
+                    latestSnapshot.positionSec = 0.0;
+                    syncWakeLock(true);
+                    refreshMediaStateAndNotification();
+                    promoteForeground();
                     NyxoMediaPlugin.dispatchMediaEvent("previous", null);
                 }
 
@@ -369,7 +395,11 @@ public class NyxoMediaService extends Service {
         if (mediaSession == null) return;
         PlaybackSnapshot snap = latestSnapshot;
         mediaSession.setActive(snap.hasTrack);
-        long durationMs = (snap.isLive || snap.durationSec <= 0) ? -1L : (long) (snap.durationSec * 1000.0);
+        long durationMs = snap.isLive
+            ? -1L
+            : (Double.isFinite(snap.durationSec) && snap.durationSec > 0.0 && snap.durationSec <= 43200.0)
+            ? Math.round(snap.durationSec * 1000.0)
+            : 0L;
         Bitmap art = getCurrentArtworkBitmap();
 
         MediaMetadataCompat.Builder meta = new MediaMetadataCompat.Builder()
