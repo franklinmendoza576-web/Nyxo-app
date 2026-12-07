@@ -114,6 +114,8 @@ class NyxoApp {
     this.suggestions = [];
     this.suggestIdx = -1;
     this.toastTimer = null;
+    this._ghostTimer = null;
+    this._modalCloseTimer = null;
     this.coverObjectUrls = new Map();
     this.specInterval = null;
     this.fadeRaf = null;
@@ -161,6 +163,8 @@ class NyxoApp {
 
     this.initSpectrumBars();
     this.bindUi();
+    this.bindScrollCompactTitle();
+    this.bindNowPlayingSheetDrag();
     this.bindAudio();
     this.bindNetwork();
     this.bindBackButton();
@@ -173,6 +177,7 @@ class NyxoApp {
     });
 
     await Promise.all([this.renderSidebar(), this.renderCurrentView()]);
+    this.updateMobileDockIndicator(this.currentView);
     this.updateChrome();
     this.ensureNotificationPermission();
     if (!this.offlineMode && navigator.onLine) {
@@ -717,12 +722,13 @@ class NyxoApp {
 
   bindBackButton() {
     window.Capacitor?.Plugins?.App?.addListener?.("backButton", () => {
-      if (!document.getElementById("modalOverlay").classList.contains("hidden")) {
+      const modalEl = document.getElementById("modalOverlay");
+      if (modalEl && !modalEl.classList.contains("hidden") && modalEl.classList.contains("is-modal-open")) {
         this.closeModal();
         return;
       }
       if (this.currentView === "now_playing") {
-        this.switchView(this.previousView || "favorites");
+        this.switchView(this.previousView && this.previousView !== "now_playing" ? this.previousView : "favorites");
       }
     });
   }
@@ -756,31 +762,219 @@ class NyxoApp {
     });
   }
 
-  // --- Navegacion ---
+  // --- Navegacion iOS 27 (GPU transform/opacity + píldora deslizante + sheet gestual) ---
+
+  getMobileNavIndex(viewKey) {
+    if (viewKey === "favorites") return 0;
+    if (viewKey === "library") return 1;
+    if (viewKey === "explore") return 2;
+    if (viewKey === "now_playing") return 3;
+    return 4;
+  }
+
+  updateMobileDockIndicator(viewKey, overrideIdx = null) {
+    const idx = overrideIdx != null ? overrideIdx : this.getMobileNavIndex(viewKey);
+    const indicator = document.getElementById("mobileNavIndicator");
+    if (indicator) {
+      indicator.style.transform = `translate3d(${idx * 100}%, 0, 0)`;
+    }
+    const btns = document.querySelectorAll(".mobile-bottom-nav .m-nav-btn");
+    btns.forEach((btn, i) => {
+      btn.classList.toggle("active", i === idx);
+    });
+  }
+
+  bindScrollCompactTitle() {
+    const listBox = document.getElementById("trackListContainer");
+    if (!listBox) return;
+    let scrolledState = false;
+    listBox.addEventListener(
+      "scroll",
+      () => {
+        const next = listBox.scrollTop > 18;
+        if (next === scrolledState) return;
+        scrolledState = next;
+        const header = document.querySelector("#listViewSection .view-header");
+        if (header) header.classList.toggle("is-scrolled", next);
+      },
+      { passive: true }
+    );
+  }
+
+  bindNowPlayingSheetDrag() {
+    const npSec = document.getElementById("nowPlayingSection");
+    const shell = document.getElementById("appShell");
+    const handle = document.getElementById("npSheetHandle");
+    const topBar = npSec?.querySelector(".np-top-bar");
+    const topbar = document.querySelector(".topbar");
+    const listSec = document.getElementById("listViewSection");
+    if (!npSec || !shell) return;
+
+    let dragging = false;
+    let startY = 0;
+    let startTime = 0;
+    let lastDy = 0;
+
+    const resetInlineSheetStyles = () => {
+      npSec.classList.remove("is-sheet-dragging");
+      shell.classList.remove("is-sheet-dragging");
+      npSec.style.transform = "";
+      if (topbar) {
+        topbar.style.transform = "";
+        topbar.style.opacity = "";
+      }
+      if (listSec) {
+        listSec.style.transform = "";
+        listSec.style.opacity = "";
+      }
+    };
+
+    const onStart = (y, target) => {
+      if (window.innerWidth > 860 || this.currentView !== "now_playing") return;
+      if (target?.closest?.("button")) return;
+      dragging = true;
+      startY = y;
+      startTime = Date.now();
+      lastDy = 0;
+      npSec.classList.add("is-sheet-dragging");
+      shell.classList.add("is-sheet-dragging");
+    };
+
+    const onMove = (y, ev) => {
+      if (!dragging) return;
+      const dy = Math.max(0, y - startY);
+      lastDy = dy;
+      if (dy > 4 && ev?.cancelable) ev.preventDefault();
+      npSec.style.transform = `translate3d(0, ${dy.toFixed(1)}px, 0)`;
+      const p = Math.min(1, dy / 320);
+      const bgScale = (0.94 + p * 0.06).toFixed(4);
+      const bgOpacity = (0.65 + p * 0.35).toFixed(3);
+      if (topbar) {
+        topbar.style.transform = `scale(${bgScale})`;
+        topbar.style.opacity = bgOpacity;
+      }
+      if (listSec) {
+        listSec.style.transform = `scale(${bgScale})`;
+        listSec.style.opacity = bgOpacity;
+      }
+    };
+
+    const onEnd = () => {
+      if (!dragging) return;
+      dragging = false;
+      const elapsed = Math.max(1, Date.now() - startTime);
+      const vy = lastDy / elapsed;
+      resetInlineSheetStyles();
+      if (lastDy > 90 || (lastDy > 30 && vy > 0.45)) {
+        const backTarget = this.previousView && this.previousView !== "now_playing" ? this.previousView : "favorites";
+        void this.switchView(backTarget);
+      }
+    };
+
+    [handle, topBar].forEach((zone) => {
+      if (!zone) return;
+      zone.addEventListener("touchstart", (e) => onStart(e.touches[0].clientY, e.target), { passive: true });
+      zone.addEventListener("touchmove", (e) => onMove(e.touches[0].clientY, e), { passive: false });
+      zone.addEventListener("touchend", onEnd, { passive: true });
+      zone.addEventListener("touchcancel", onEnd, { passive: true });
+    });
+  }
+
+  clearListTransitionArtifacts() {
+    if (this._ghostTimer) {
+      clearTimeout(this._ghostTimer);
+      this._ghostTimer = null;
+    }
+    const panel = document.getElementById("contentPanel");
+    if (panel) {
+      panel.querySelectorAll(".view-ghost").forEach((g) => g.remove());
+    }
+    const listSec = document.getElementById("listViewSection");
+    if (listSec) {
+      listSec.classList.remove("view-entering", "view-tab-next", "view-tab-prev", "view-push-in", "view-pop-under");
+    }
+  }
 
   async switchView(viewKey) {
     this.hideSuggestions();
-    if (viewKey !== "now_playing") this.previousView = viewKey;
-    else if (this.currentView !== "now_playing") this.previousView = this.currentView;
+    const oldView = this.currentView;
+    const isNp = viewKey === "now_playing";
+    const mainTabs = ["favorites", "library", "explore"];
+    const isSecondary = (v) => Boolean(v && v !== "now_playing" && !mainTabs.includes(v));
+
+    if (!isNp) this.previousView = viewKey;
+    else if (oldView !== "now_playing") this.previousView = oldView;
     this.currentView = viewKey;
 
-    document.querySelectorAll(".nav-btn, .m-nav-btn[data-view]").forEach((btn) => {
+    document.querySelectorAll(".nav-btn[data-view]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.view === viewKey);
     });
+    this.updateMobileDockIndicator(viewKey);
 
-    const isNp = viewKey === "now_playing";
+    const panel = document.getElementById("contentPanel");
     const listSec = document.getElementById("listViewSection");
     const npSec = document.getElementById("nowPlayingSection");
     const shell = document.getElementById("appShell");
+
+    this.clearListTransitionArtifacts();
+
+    const reducedMotion = Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+    const sameView = viewKey === oldView;
+    const wasNp = oldView === "now_playing";
+
+    const oldTabIdx = mainTabs.indexOf(oldView);
+    const newTabIdx = mainTabs.indexOf(viewKey);
+    const isTabSwitch = !sameView && oldTabIdx !== -1 && newTabIdx !== -1;
+    const isPush = !sameView && !isNp && !wasNp && isSecondary(viewKey);
+    const isPop = !sameView && !isNp && !wasNp && isSecondary(oldView) && mainTabs.includes(viewKey);
+
+    let ghost = null;
+    if ((isPush || isPop) && panel && listSec && !reducedMotion) {
+      const oldListBox = document.getElementById("trackListContainer");
+      const oldScrollTop = oldListBox ? oldListBox.scrollTop : 0;
+      ghost = listSec.cloneNode(true);
+      ghost.removeAttribute("id");
+      ghost.querySelectorAll("[id]").forEach((n) => n.removeAttribute("id"));
+      ghost.classList.remove("desktop-hidden", "view-entering", "view-tab-next", "view-tab-prev", "view-push-in", "view-pop-under");
+      ghost.classList.add("view-ghost", isPush ? "is-push-under" : "is-pop-out");
+      panel.appendChild(ghost);
+      const ghostList = ghost.querySelector(".track-list");
+      if (ghostList) ghostList.scrollTop = oldScrollTop;
+    }
+
+    if (listSec) listSec.classList.toggle("desktop-hidden", isNp);
+    if (npSec) {
+      npSec.classList.toggle("desktop-hidden", !isNp);
+      npSec.classList.toggle("is-sheet-open", isNp);
+    }
     if (shell) shell.classList.toggle("is-now-playing", isNp);
-    const targetSec = isNp ? npSec : listSec;
-    listSec.classList.toggle("hidden", isNp);
-    npSec.classList.toggle("hidden", !isNp);
-    targetSec.classList.add("view-entering");
-    requestAnimationFrame(() => targetSec.classList.remove("view-entering"));
 
     await this.renderCurrentView();
     this.updateChrome();
+
+    if (!isNp && listSec) {
+      const header = listSec.querySelector(".view-header");
+      const listBox = document.getElementById("trackListContainer");
+      if (header) header.classList.remove("is-scrolled");
+      if (listBox && viewKey !== "queue" && !sameView && !wasNp) {
+        listBox.scrollTop = 0;
+      }
+
+      if (!reducedMotion && !sameView && !wasNp) {
+        if (isPush) {
+          listSec.classList.add("view-push-in");
+          this._ghostTimer = setTimeout(() => this.clearListTransitionArtifacts(), 340);
+        } else if (isPop) {
+          listSec.classList.add("view-pop-under");
+          this._ghostTimer = setTimeout(() => this.clearListTransitionArtifacts(), 340);
+        } else if (isTabSwitch) {
+          void listSec.offsetWidth;
+          listSec.classList.add(newTabIdx > oldTabIdx ? "view-tab-next" : "view-tab-prev");
+          this._ghostTimer = setTimeout(() => this.clearListTransitionArtifacts(), 280);
+        }
+      }
+    }
+
     if (viewKey === "explore" && !this.offlineMode && !this.onlineResults.length && !this.onlineLoading) {
       this.loadOnlineCatalog(this.getSearchQuery());
     }
@@ -2018,6 +2212,7 @@ class NyxoApp {
   }
 
   openMobileMoreMenu() {
+    this.updateMobileDockIndicator(this.currentView, 4);
     this.openModal(
       "Biblioteca y Playlists",
       `<button class="pill-btn full" id="mBtnRecent">◔ Recientes</button>
@@ -2032,13 +2227,28 @@ class NyxoApp {
   }
 
   openModal(title, html) {
+    if (this._modalCloseTimer) {
+      clearTimeout(this._modalCloseTimer);
+      this._modalCloseTimer = null;
+    }
+    const overlay = document.getElementById("modalOverlay");
     document.getElementById("modalTitle").textContent = title;
     document.getElementById("modalBody").innerHTML = html;
-    document.getElementById("modalOverlay").classList.remove("hidden");
+    overlay.classList.remove("hidden");
+    requestAnimationFrame(() => overlay.classList.add("is-modal-open"));
   }
 
   closeModal() {
-    document.getElementById("modalOverlay").classList.add("hidden");
+    const overlay = document.getElementById("modalOverlay");
+    overlay.classList.remove("is-modal-open");
+    this.updateMobileDockIndicator(this.currentView);
+    if (this._modalCloseTimer) clearTimeout(this._modalCloseTimer);
+    this._modalCloseTimer = setTimeout(() => {
+      if (!overlay.classList.contains("is-modal-open")) {
+        overlay.classList.add("hidden");
+      }
+      this._modalCloseTimer = null;
+    }, 200);
   }
 
   showToast(msg, isErr = false) {

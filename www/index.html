@@ -119,8 +119,11 @@
           <div id="emptyStateBox" class="empty-state hidden"></div>
         </section>
 
-        <!-- Vista Ahora Suena estilo mobile / Spotify -->
-        <section id="nowPlayingSection" class="view-section now-playing-section hidden">
+        <!-- Vista Ahora Suena estilo iOS 27 / Apple Music -->
+        <section id="nowPlayingSection" class="view-section now-playing-section desktop-hidden" aria-label="Ahora suena">
+          <div class="np-sheet-grabber-wrap" id="npSheetHandle">
+            <span class="np-sheet-grabber" aria-hidden="true"></span>
+          </div>
           <div class="np-top-bar">
             <button id="btnNpBack" class="pill-btn sm">← Volver</button>
             <span class="np-heading">Ahora suena</span>
@@ -213,6 +216,7 @@
 
     <!-- Navegacion inferior flotante Liquid Glass para celulares (< 860px) -->
     <nav class="glass-panel mobile-bottom-nav" aria-label="Menu movil">
+      <div id="mobileNavIndicator" class="m-nav-indicator" aria-hidden="true"></div>
       <button class="m-nav-btn active" data-view="favorites">
         <span class="m-ico" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
