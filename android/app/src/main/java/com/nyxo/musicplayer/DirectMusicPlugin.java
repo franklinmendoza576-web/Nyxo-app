@@ -59,6 +59,7 @@ public class DirectMusicPlugin extends Plugin {
 
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private final ConcurrentHashMap<String, CachedStream> streamCache = new ConcurrentHashMap<>();
+    private final LocalStreamProxy localProxy = new LocalStreamProxy();
     private volatile String cachedVisitorData = "";
 
     private static final class CachedStream {
@@ -77,18 +78,21 @@ public class DirectMusicPlugin extends Plugin {
         final int itag;
         final int bitrate;
         final int codecRank;
+        final long contentLength;
 
-        AudioCandidate(String url, String mimeType, int itag, int bitrate, int codecRank) {
+        AudioCandidate(String url, String mimeType, int itag, int bitrate, int codecRank, long contentLength) {
             this.url = url;
             this.mimeType = mimeType;
             this.itag = itag;
             this.bitrate = bitrate;
             this.codecRank = codecRank;
+            this.contentLength = contentLength;
         }
     }
 
     @Override
     protected void handleOnDestroy() {
+        localProxy.shutdown();
         executor.shutdownNow();
         super.handleOnDestroy();
     }
@@ -270,20 +274,32 @@ public class DirectMusicPlugin extends Plugin {
         }
 
         int winningIdx = -1;
+        String clientUa = "ANDROID_VR".equals(clientType) ? ANDROID_VR_UA : IOS_UA;
         for (int i = 0; i < Math.min(candidates.size(), 3); i++) {
-            if (probeDirectAudioUrl(candidates.get(i).url)) {
+            if (probeDirectAudioUrl(candidates.get(i).url, clientUa)) {
                 winningIdx = i;
                 break;
             }
         }
         if (winningIdx < 0) {
-            throw new IllegalStateException(clientType + " stream candidates rejected WebView probe");
+            throw new IllegalStateException(clientType + " stream candidates rejected probe");
         }
 
         AudioCandidate winner = candidates.get(winningIdx);
+        String proxiedPrimary = localProxy.registerStream(winner.url, clientUa, winner.mimeType, winner.contentLength);
+        String finalPrimaryUrl = (proxiedPrimary != null && !proxiedPrimary.isEmpty()) ? proxiedPrimary : winner.url;
+
         JSArray altUrls = new JSArray();
         for (int i = winningIdx + 1; i < candidates.size(); i++) {
-            altUrls.put(candidates.get(i).url);
+            AudioCandidate alt = candidates.get(i);
+            String altProxied = localProxy.registerStream(alt.url, clientUa, alt.mimeType, alt.contentLength);
+            if (altProxied != null && !altProxied.isEmpty()) {
+                altUrls.put(altProxied);
+            }
+            altUrls.put(alt.url);
+        }
+        if (proxiedPrimary != null && !proxiedPrimary.isEmpty()) {
+            altUrls.put(winner.url);
         }
 
         JSONObject details = resp.optJSONObject("videoDetails");
@@ -310,7 +326,7 @@ public class DirectMusicPlugin extends Plugin {
         }
 
         JSObject out = new JSObject();
-        out.put("url", winner.url);
+        out.put("url", finalPrimaryUrl);
         out.put("altUrls", altUrls);
         out.put("duration", Math.max(0, durationSec));
         out.put("mimeType", winner.mimeType);
@@ -339,8 +355,9 @@ public class DirectMusicPlugin extends Plugin {
 
                 int itag = fmt.optInt("itag", 0);
                 int bitrate = fmt.optInt("bitrate", 0);
+                long contentLen = parseLongSafe(fmt.optString("contentLength", "0"));
                 int rank = mime.contains("audio/mp4") || mime.contains("mp4a") ? 2 : (mime.contains("audio/webm") || mime.contains("opus") ? 1 : 0);
-                list.add(new AudioCandidate(url, mime, itag, bitrate, rank));
+                list.add(new AudioCandidate(url, mime, itag, bitrate, rank, contentLen));
             }
         }
 
@@ -355,8 +372,9 @@ public class DirectMusicPlugin extends Plugin {
                     if (url.isEmpty() || !seenUrls.add(url)) continue;
                     int itag = fmt.optInt("itag", 0);
                     int bitrate = fmt.optInt("bitrate", 0);
+                    long contentLen = parseLongSafe(fmt.optString("contentLength", "0"));
                     int rank = mime.contains("mp4") ? 1 : 0;
-                    list.add(new AudioCandidate(url, mime, itag, bitrate, rank));
+                    list.add(new AudioCandidate(url, mime, itag, bitrate, rank, contentLen));
                 }
             }
         }
@@ -388,7 +406,7 @@ public class DirectMusicPlugin extends Plugin {
         return list;
     }
 
-    private boolean probeDirectAudioUrl(String streamUrl) {
+    private boolean probeDirectAudioUrl(String streamUrl, String ua) {
         if (streamUrl == null || streamUrl.isEmpty()) return false;
         HttpURLConnection conn = null;
         try {
@@ -398,7 +416,7 @@ public class DirectMusicPlugin extends Plugin {
             conn.setReadTimeout(1500);
             conn.setRequestMethod("GET");
             conn.setRequestProperty("Range", "bytes=0-1");
-            conn.setRequestProperty("User-Agent", WEBVIEW_MOBILE_UA);
+            conn.setRequestProperty("User-Agent", (ua != null && !ua.isEmpty()) ? ua : WEBVIEW_MOBILE_UA);
             int code = conn.getResponseCode();
             if (code >= 400) return false;
             String ct = conn.getContentType();
