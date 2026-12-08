@@ -409,6 +409,7 @@ public class NyxoMediaService extends Service {
             .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, safeStr(snap.album, "VynCloud"))
             .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, durationMs);
         if (art != null) {
+            meta.putBitmap(MediaMetadataCompat.METADATA_KEY_ART, art);
             meta.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, art);
             meta.putBitmap(MediaMetadataCompat.METADATA_KEY_DISPLAY_ICON, art);
         }
@@ -579,6 +580,12 @@ public class NyxoMediaService extends Service {
             Bitmap bmp = null;
             try {
                 bmp = decodeArtworkUrl(url);
+                if (bmp == null && !url.contains("i.ytimg.com")) {
+                    String ytVid = extractYouTubeVideoIdFromMediaId(expectedMediaId);
+                    if (!ytVid.isEmpty()) {
+                        bmp = decodeArtworkUrl("https://i.ytimg.com/vi/" + ytVid + "/hqdefault.jpg");
+                    }
+                }
                 if (bmp != null) {
                     artworkCache.put(url, bmp);
                 }
@@ -600,6 +607,16 @@ public class NyxoMediaService extends Service {
         });
     }
 
+    private String extractYouTubeVideoIdFromMediaId(String mediaId) {
+        if (mediaId == null) return "";
+        int ytIdx = mediaId.indexOf("yt:");
+        if (ytIdx >= 0) {
+            String tail = mediaId.substring(ytIdx + 3).trim();
+            if (tail.length() >= 11) return tail.substring(0, 11);
+        }
+        return "";
+    }
+
     private Bitmap decodeArtworkUrl(String url) {
         try {
             if (url.startsWith("data:image")) {
@@ -617,9 +634,10 @@ public class NyxoMediaService extends Service {
             for (int hop = 0; hop < 3; hop++) {
                 HttpURLConnection conn = (HttpURLConnection) new URL(currentUrl).openConnection();
                 conn.setInstanceFollowRedirects(true);
-                conn.setConnectTimeout(3000);
-                conn.setReadTimeout(3500);
+                conn.setConnectTimeout(4000);
+                conn.setReadTimeout(5000);
                 conn.setRequestProperty("User-Agent", MOBILE_UA);
+                conn.setRequestProperty("Accept", "image/webp,image/png,image/jpeg,*/*");
                 conn.connect();
                 int code = conn.getResponseCode();
                 if (code == HttpURLConnection.HTTP_MOVED_PERM ||

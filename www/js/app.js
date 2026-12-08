@@ -1,5 +1,5 @@
 import { NyxoDB, inferAudioMime } from "./db.js";
-import { NyxoCatalogService, downloadBlobWithFallback } from "./sources.js";
+import { NyxoCatalogService, downloadBlobWithFallback, normalizeCoverUrl } from "./sources.js";
 
 function blobToDataUrl(blob) {
   return new Promise((resolve, reject) => {
@@ -284,7 +284,7 @@ class NyxoApp {
     const btnClear = document.getElementById("btnClearSearch");
     searchInput.addEventListener("input", () => this.onSearchInput());
     searchInput.addEventListener("keydown", (e) => this.onSearchKeyDown(e));
-    searchInput.addEventListener("blur", () => setTimeout(() => this.hideSuggestions(), 180));
+    searchInput.addEventListener("blur", () => setTimeout(() => this.hideSuggestions(), 240));
     btnClear.addEventListener("click", () => {
       searchInput.value = "";
       btnClear.classList.add("hidden");
@@ -1279,11 +1279,18 @@ class NyxoApp {
       })
       .join("");
     dd.querySelectorAll(".suggest-row").forEach((el) => {
-      el.addEventListener("mousedown", (ev) => {
+      let triggered = false;
+      const runActivate = (ev) => {
+        if (triggered) return;
+        triggered = true;
         ev.preventDefault();
         const item = this.suggestions[Number(el.dataset.sidx)];
-        if (item) this.activateSuggestion(item);
+        if (item) void this.activateSuggestion(item);
+      };
+      el.addEventListener("mousedown", (ev) => {
+        if (ev.button === 0) runActivate(ev);
       });
+      el.addEventListener("click", (ev) => runActivate(ev));
     });
     dd.classList.remove("hidden");
   }
@@ -1356,7 +1363,7 @@ class NyxoApp {
 
   scheduleSearchPrefetch(items) {
     if (!Array.isArray(items) || !items.length || this.offlineMode || !navigator.onLine) return;
-    if (this.isResolvingTrack || this.isPreparingTrack || this.isBuffering) return;
+    if (this.isResolvingTrack || this.isPreparingTrack) return;
     if (this.searchPrefetchTimer) {
       clearTimeout(this.searchPrefetchTimer);
       this.searchPrefetchTimer = null;
@@ -1367,26 +1374,34 @@ class NyxoApp {
       } catch (_) {}
       this.prefetchAbortCtrl = null;
     }
-    const targets = items.slice(0, 2);
+    // Pre-resolver en silencio el audio del resultado #1 apenas lleguen resultados de busqueda
+    const targets = items.slice(0, 1);
     const ctrl = new AbortController();
     this.prefetchAbortCtrl = ctrl;
     this.searchPrefetchTimer = setTimeout(async () => {
       this.searchPrefetchTimer = null;
       for (const candidate of targets) {
         if (ctrl.signal.aborted || this.offlineMode || !navigator.onLine) return;
-        if (this.isResolvingTrack || this.isPreparingTrack || this.isBuffering) return;
+        if (this.isResolvingTrack || this.isPreparingTrack) return;
         try {
           const resolved = await this.catalog.preResolveTrack(candidate, { signal: ctrl.signal });
           if (ctrl.signal.aborted) return;
           if (resolved?.streamUrl) {
             const idx = this.onlineResults.findIndex((r) => r.id === candidate.id);
             if (idx >= 0) {
-              this.onlineResults[idx] = { ...this.onlineResults[idx], ...resolved };
+              const cur = this.onlineResults[idx];
+              this.onlineResults[idx] = {
+                ...cur,
+                ...resolved,
+                title: cur.title,
+                artist: cur.artist,
+                coverUrl: normalizeCoverUrl(cur.coverUrl || resolved.coverUrl, cur.videoId),
+              };
             }
           }
         } catch (_) {}
       }
-    }, 120);
+    }, 20);
   }
 
   async loadOnlineCatalog(query = "") {
@@ -1410,7 +1425,7 @@ class NyxoApp {
       this.onlineResults = items;
       if (items.length && !this.offlineMode && navigator.onLine) {
         this.catalog.warmUpPools();
-        if (!this.isResolvingTrack && !this.isPreparingTrack && !this.isBuffering) {
+        if (!this.isResolvingTrack && !this.isPreparingTrack) {
           this.scheduleSearchPrefetch(items);
         }
       }
@@ -1519,6 +1534,9 @@ class NyxoApp {
         ? "Buscando en catalogos..."
         : `${this.onlineResults.length} resultados listos para reproducir o guardar`;
       tracks = this.offlineMode ? [] : this.onlineResults;
+      if (!this.offlineMode && tracks.length) {
+        actions.push({ label: "▶ Reproducir #1", primary: true, fn: () => this.playFromList(tracks[0], tracks) });
+      }
       actions.push({ label: "Actualizar", fn: () => this.loadOnlineCatalog(q) });
       chips = EXPLORE_SOURCES.map((s) => ({
         label: s.label,
@@ -1621,6 +1639,7 @@ class NyxoApp {
         onRemovePlaylist: this.currentView.startsWith("playlist:"),
         onRemoveQueue: isQueueView,
         isQueueList: isQueueView,
+        showQuickPlayFirst: this.currentView === "explore" && !this.offlineMode,
       });
       if (isQueueView) this.scrollActiveRowIntoView(listBox);
     }
@@ -1652,6 +1671,11 @@ class NyxoApp {
           <span class="row-status ${statusClass}">${statusTxt}</span>
           <span class="row-dur">${t.isLive ? "VIVO" : fmtTime(t.duration)}</span>
           <div class="row-actions">
+            ${
+              opts.showQuickPlayFirst && idx === 0 && !t.isLive
+                ? `<button class="row-icon-btn quick-play-btn" data-act="play" title="Reproducir #1">▶</button>`
+                : ""
+            }
             <button class="row-icon-btn ${t.isFavorite ? "fav-on" : ""}" data-act="fav" title="Favorita">${t.isFavorite ? "♥" : "♡"}</button>
             ${
               !t.isLive
@@ -1675,7 +1699,8 @@ class NyxoApp {
         if (actBtn) {
           e.stopPropagation();
           const act = actBtn.dataset.act;
-          if (act === "fav") this.toggleFavorite(track);
+          if (act === "play") this.playFromList(track, tracks);
+          else if (act === "fav") this.toggleFavorite(track);
           else if (act === "dl") this.downloadOrVerifyOffline(track);
           else if (act === "pl") this.openAddToPlaylistModal(track);
           else if (act === "rm") {
@@ -1988,7 +2013,7 @@ class NyxoApp {
           ...resolved,
           title: track.title,
           artist: track.artist,
-          coverUrl: track.coverUrl || resolved.coverUrl,
+          coverUrl: normalizeCoverUrl(track.coverUrl || resolved.coverUrl || "", track.videoId),
           album: track.album || resolved.album,
           catalogDuration: initialCatalogDur || resolved.duration || 0,
           duration: Number(resolved.duration || initialCatalogDur || 0),
@@ -2079,7 +2104,7 @@ class NyxoApp {
           ...resolved,
           title: cur.title,
           artist: cur.artist,
-          coverUrl: cur.coverUrl || resolved.coverUrl,
+          coverUrl: normalizeCoverUrl(cur.coverUrl || resolved.coverUrl || "", cur.videoId),
           album: cur.album || resolved.album,
           catalogDuration: cur.catalogDuration || cur.duration || resolved.duration || 0,
           queueUid: nextUid,
@@ -2313,7 +2338,7 @@ class NyxoApp {
           ...resolved,
           title: track.title,
           artist: track.artist,
-          coverUrl: track.coverUrl || resolved.coverUrl,
+          coverUrl: normalizeCoverUrl(track.coverUrl || resolved.coverUrl || "", track.videoId),
           album: track.album || resolved.album,
         };
       }
@@ -2596,8 +2621,9 @@ class NyxoApp {
 
   async resolveNativeArtworkUrl(track) {
     if (!track) return "";
+    const vid = track.videoId || (String(track.id || "").startsWith("yt:") ? track.id.slice(3) : "");
     if (track.coverUrl && !String(track.coverUrl).startsWith("blob:") && !String(track.coverUrl).startsWith("./")) {
-      return track.coverUrl;
+      return normalizeCoverUrl(track.coverUrl, vid);
     }
     if (this.coverDataUrls.has(track.id)) {
       return this.coverDataUrls.get(track.id);
@@ -2613,7 +2639,17 @@ class NyxoApp {
         }
       } catch (_) {}
     }
+    if (vid) {
+      return normalizeCoverUrl("", vid);
+    }
     return "";
+  }
+
+  getNativeMediaId(track) {
+    if (!track) return "none";
+    const base = String(track.queueUid || track.id || "none");
+    const vid = track.videoId || (String(track.id || "").startsWith("yt:") ? track.id.slice(3) : "");
+    return vid && !base.includes(`yt:${vid}`) ? `${base}|yt:${vid}` : base;
   }
 
   getSafeNativeDurationSec(track) {
@@ -2661,7 +2697,7 @@ class NyxoApp {
           : 0;
       const artUrl = await this.resolveNativeArtworkUrl(t);
       if (expectedRequestId !== this.playRequestId) return;
-      const mediaId = String(t?.queueUid || t?.id || "none");
+      const mediaId = this.getNativeMediaId(t);
       const titleStr = t?.title || "VynCloud";
       const artistStr = t?.artist || "Offline & Online";
       const stateKey = `${mediaId}|${playbackState}|${Math.round(dur)}|${titleStr}|${artistStr}|${artUrl}`;
@@ -2702,7 +2738,7 @@ class NyxoApp {
       const playbackState = this.isBuffering || this.isResolvingTrack ? "buffering" : !this.audio.paused ? "playing" : "paused";
       Promise.resolve(
         media.updatePosition({
-          mediaId: String(this.currentTrack?.queueUid || this.currentTrack?.id || ""),
+          mediaId: this.getNativeMediaId(this.currentTrack),
           position: pos,
           duration: dur,
           isPlaying: playbackState === "playing",
@@ -2771,7 +2807,8 @@ class NyxoApp {
       : "A continuacion · 0 canciones";
 
     if (t) {
-      const cov = t.coverUrl || "./assets/vyncloud_icon.png";
+      const vid = t.videoId || (String(t.id || "").startsWith("yt:") ? t.id.slice(3) : "");
+      const cov = (t.coverUrl || vid ? normalizeCoverUrl(t.coverUrl, vid) : "") || "./assets/vyncloud_icon.png";
       const miniCovEl = document.getElementById("miniCoverImg");
       const heroCovEl = document.getElementById("heroCoverImg");
       if (miniCovEl.dataset.lastCov !== cov) {

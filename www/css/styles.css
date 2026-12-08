@@ -922,6 +922,13 @@ body,
   color: var(--offline-green);
 }
 
+.row-icon-btn.quick-play-btn {
+  background: rgba(124, 232, 247, 0.16);
+  border-color: rgba(124, 232, 247, 0.42);
+  color: var(--nyxo-cyan);
+  font-size: 12px;
+}
+
 .empty-state {
   flex: 1;
   display: flex;

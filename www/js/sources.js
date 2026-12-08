@@ -293,7 +293,9 @@ export function scoreTrackRelevance(track, query) {
   if (track.isPreview || track.source === "itunes" || track.source === "deezer") {
     score += Number(track.catalogPriority || 0);
   } else if (isFull) {
-    if (track.source === "piped" || track.source === "invidious") {
+    if (track.source === "ytmusic") {
+      score += 110;
+    } else if (track.source === "piped" || track.source === "invidious") {
       score += 70;
     } else if (track.source === "audius") {
       score += track.isVerifiedChannel ? 30 : -15;
@@ -303,6 +305,33 @@ export function scoreTrackRelevance(track, query) {
   }
 
   return score;
+}
+
+export function normalizeCoverUrl(rawUrl, videoId = "") {
+  let clean = String(rawUrl || "").trim();
+  if (clean) {
+    if (clean.startsWith("//")) clean = `https:${clean}`;
+    if (clean.includes("lh3.googleusercontent.com") || clean.includes("yt3.ggpht.com")) {
+      clean = clean.replace(/=[ws]\d+(?:-h\d+)?(?:-[a-zA-Z0-9]+)*$/, "=w544-h544-l90-rj");
+      return clean;
+    }
+    if (clean.includes("i.ytimg.com/vi/")) {
+      return clean
+        .replace("/default.jpg", "/hqdefault.jpg")
+        .replace("/mqdefault.jpg", "/hqdefault.jpg");
+    }
+    return clean;
+  }
+  const vid = String(videoId || "").trim();
+  return vid ? `https://i.ytimg.com/vi/${vid}/hqdefault.jpg` : "";
+}
+
+function getDirectMusicPlugin() {
+  const cap = globalThis.Capacitor;
+  const plugin = cap?.Plugins?.DirectMusic;
+  if (!cap?.isNativePlatform?.() || !plugin) return null;
+  if (typeof plugin.searchSongs !== "function" || typeof plugin.getAudioStream !== "function") return null;
+  return plugin;
 }
 
 function parseDurationStr(raw) {
@@ -572,6 +601,7 @@ export class NyxoCatalogService {
   }
 
   warmUpPools() {
+    if (getDirectMusicPlugin()) return;
     this._refreshPoolsInBackground();
     if (!this._fastestInvidious || this._isDead(this._fastestInvidious)) {
       this._racePool(
@@ -897,7 +927,74 @@ export class NyxoCatalogService {
     return out;
   }
 
-  // --- Resolucion de stream de audio real (>60s) para un videoId via Piped o Invidious ---
+  // --- 0. Plugin nativo DirectMusic (YouTube Music InnerTube directo en Android) ---
+
+  async searchDirectMusic(query = "", limit = 20, opts = {}) {
+    const clean = String(query || "").trim();
+    const plugin = getDirectMusicPlugin();
+    if (!clean || !plugin || opts?.signal?.aborted) return [];
+
+    let timer;
+    let onAbort;
+    const timeoutMs = Math.max(1200, Number(opts?.timeoutMs || 4500));
+    try {
+      const reqPromise = plugin.searchSongs({ query: clean, limit });
+      const guardPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("DirectMusic search timeout")), timeoutMs);
+        if (opts?.signal) {
+          onAbort = () => reject(createAbortError());
+          opts.signal.addEventListener("abort", onAbort, { once: true });
+        }
+      });
+      const res = await Promise.race([reqPromise, guardPromise]);
+      if (opts?.signal?.aborted) return [];
+      const rawList = Array.isArray(res?.tracks) ? res.tracks : [];
+      const wantsAltered = hasAlteredQueryIntent(clean);
+      const out = [];
+      for (const item of rawList) {
+        const vid = String(item?.videoId || "").trim();
+        if (!vid) continue;
+        const dur = Number(item?.durationSeconds || item?.duration || 0);
+        if (dur > 0 && dur < 35) continue;
+        const title = String(item?.title || "Sin titulo").trim();
+        const artist = String(item?.artist || "Artista").trim();
+        const albumName = String(item?.album || "").trim();
+        const row = {
+          id: `yt:${vid}`,
+          videoId: vid,
+          title,
+          artist,
+          rawTitle: title,
+          rawChannel: artist,
+          isVerifiedChannel: true,
+          isOfficialCatalogMatch: true,
+          album: albumName ? `${albumName} · YouTube Music` : "YouTube Music",
+          genre: "Musica",
+          duration: dur,
+          catalogDuration: dur,
+          source: "ytmusic",
+          remoteId: vid,
+          streamUrl: "",
+          coverUrl: normalizeCoverUrl(item?.coverUrl, vid),
+          isLive: false,
+          isFullTrack: true,
+          isPreview: false,
+        };
+        if (!wantsAltered && isAlteredVersion(row)) continue;
+        out.push(row);
+        if (out.length >= limit) break;
+      }
+      return out;
+    } catch (err) {
+      if (err?.name === "AbortError" || opts?.signal?.aborted) throw createAbortError();
+      return [];
+    } finally {
+      clearTimeout(timer);
+      if (opts?.signal && onAbort) opts.signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  // --- Resolucion de stream de audio real (>60s) para un videoId (DirectMusic InnerTube o respaldo Piped/Invidious) ---
 
   async resolveYoutubeAudioUrl(videoId, opts = {}) {
     const vid = String(videoId || "").trim();
@@ -926,11 +1023,56 @@ export class NyxoCatalogService {
 
     const runResolve = async () => {
       if (externalSignal?.aborted) return null;
+
+      const excludedHosts = new Set((opts.excludeHosts || []).filter(Boolean));
+      const directPlugin = getDirectMusicPlugin();
+      const skipDirect =
+        opts.skipDirectPlugin ||
+        [...excludedHosts].some((h) => String(h).startsWith("ytmusic_direct"));
+
+      if (directPlugin && !skipDirect) {
+        let onAbort;
+        let timer;
+        try {
+          const reqPromise = directPlugin.getAudioStream({
+            videoId: vid,
+            forceRefresh: Boolean(opts.verifyFormats),
+          });
+          const guardPromise = new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error("DirectMusic stream timeout")), 5500);
+            if (externalSignal) {
+              onAbort = () => reject(createAbortError());
+              externalSignal.addEventListener("abort", onAbort, { once: true });
+            }
+          });
+          const res = await Promise.race([reqPromise, guardPromise]);
+          if (externalSignal?.aborted) return null;
+          const dur = Number(res?.duration || 0);
+          const durOk = !hasExpected || !dur || Math.abs(dur - expectedDuration) <= MAX_DURATION_DIFF_SEC;
+          if (res?.url && durOk && (dur === 0 || dur >= MIN_FULL_DURATION_SEC)) {
+            const winner = {
+              url: res.url,
+              altUrls: Array.isArray(res.altUrls) ? res.altUrls : [],
+              duration: dur || expectedDuration,
+              source: "ytmusic",
+              host: res.host || "ytmusic_direct",
+              coverUrl: normalizeCoverUrl(res.coverUrl, vid),
+            };
+            this._streamUrlCache.set(vid, { exp: Date.now() + STREAM_CACHE_TTL_MS, info: winner });
+            return winner;
+          }
+        } catch (err) {
+          if (externalSignal?.aborted || err?.name === "AbortError") return null;
+        } finally {
+          clearTimeout(timer);
+          if (externalSignal && onAbort) externalSignal.removeEventListener("abort", onAbort);
+        }
+      }
+
       this._refreshPoolsInBackground();
 
       const tStart = Date.now();
       const maxBudgetMs = Math.max(HTTP_TIMEOUT_MS, Number(opts.maxTimeoutMs || TOTAL_RESOLVE_TIMEOUT_MS));
-      const excludedHosts = new Set((opts.excludeHosts || []).filter(Boolean));
       const invRanked = this._getRankedInstances(this._invidiousPool, this._fastestInvidious, "stream");
       const pipedRanked = this._getRankedInstances(this._pipedPool, this._fastestPiped, "stream");
 
@@ -1183,7 +1325,7 @@ export class NyxoCatalogService {
     const vid = track.videoId || (String(track.id || "").startsWith("yt:") ? track.id.slice(3) : "");
     if (vid) {
       const old = this._streamUrlCache.get(vid);
-      if (old?.info?.host) this._markDead(old.info.host);
+      if (old?.info?.host && String(old.info.host).startsWith("http")) this._markDead(old.info.host);
       this._streamUrlCache.delete(vid);
     }
     this._resolvedTrackCache.delete(track.id);
@@ -1542,10 +1684,10 @@ export class NyxoCatalogService {
         (hasRefDur && track.source !== "audius" && track.source !== "archive")
     );
 
-    // 1. Si ya tenemos videoId (Piped/Invidious): resolver stream directo sin segunda busqueda
+    // 1. Si ya tenemos videoId (DirectMusic / Piped / Invidious): resolver stream directo sin segunda busqueda
     const vid = track.videoId || (String(track.id || "").startsWith("yt:") ? track.id.slice(3) : "");
     const allowRescue = Boolean(opts?.allowRescueSearch || track._allowRescue);
-    if (vid && !excludedSet.has(vid) && (!track.streamUrl || track.source === "invidious" || track.source === "piped")) {
+    if (vid && !excludedSet.has(vid) && (!track.streamUrl || track.source === "ytmusic" || track.source === "invidious" || track.source === "piped")) {
       const info = await this.resolveYoutubeAudioUrl(vid, {
         verifyFormats,
         excludeHosts: track._excludeHosts || [],
@@ -1561,6 +1703,7 @@ export class NyxoCatalogService {
         if (durOk) {
           const patch = {
             videoId: vid,
+            coverUrl: normalizeCoverUrl(track.coverUrl || info.coverUrl || "", vid),
             streamUrl: info.url,
             _altUrls: info.altUrls || [],
             streamHost: info.host || "",
@@ -1678,7 +1821,7 @@ export class NyxoCatalogService {
           const patch = {
             title: track.title,
             artist: track.artist,
-            coverUrl: track.coverUrl || cand.coverUrl,
+            coverUrl: normalizeCoverUrl(track.coverUrl || cand.coverUrl || "", cand.videoId || track.videoId || ""),
             videoId: cand.videoId || track.videoId || "",
             streamUrl: finalStreamUrl,
             _altUrls: finalAltUrls,
@@ -1707,6 +1850,11 @@ export class NyxoCatalogService {
           this.searchPipedFast(q, 8, { signal: qSignal, maxParallel: 2 }).then((list) => resolveBatch(list, q, qSignal)),
           this.searchInvidious(q, 8, { signal: qSignal, maxParallel: 2 }).then((list) => resolveBatch(list, q, qSignal)),
         ];
+        if (getDirectMusicPlugin()) {
+          racers.unshift(
+            this.searchDirectMusic(q, 6, { signal: qSignal }).then((list) => resolveBatch(list, q, qSignal))
+          );
+        }
         // No usar remixes de Audius como respaldo para canciones comerciales de catalogo
         if (!isCommercialCatalog) {
           racers.push(this.searchAudius(q, "Todos", 6).then((list) => resolveBatch(list, q, qSignal)));
@@ -1736,6 +1884,16 @@ export class NyxoCatalogService {
     const cacheKey = `mix:${clean.toLowerCase()}:${limit}`;
     const cached = this._searchCache.get(cacheKey);
     if (cached && cached.exp > Date.now()) return this._enrich(cached.items);
+
+    // En Android, usar DirectMusic (YouTube Music WEB_REMIX oficial) como buscador principal por defecto
+    if (getDirectMusicPlugin()) {
+      const directItems = await this.searchDirectMusic(clean, Math.min(25, limit));
+      if (directItems.length) {
+        const sliced = directItems.slice(0, limit);
+        this._searchCache.set(cacheKey, { exp: Date.now() + 90000, items: sliced });
+        return this._enrich(sliced);
+      }
+    }
 
     const [invRes, pipRes, audRes, dzRes, itRes, archRes] = await Promise.allSettled([
       this.searchInvidious(clean, 14, { timeoutMs: SEARCH_TIMEOUT_MS }),
@@ -1918,16 +2076,30 @@ export class NyxoCatalogService {
     if (!onlineItems) {
       let combined = [];
       try {
-        // Fuente ligera (iTunes / Deezer) con timeout maximo 1.5s y AbortController, sin bloquearse en servidores de streaming
         const raceMeta = (fn) =>
           fn().then((list) => {
             if (!Array.isArray(list) || !list.length) throw new Error("Empty metadata");
             return list;
           });
-        combined = await Promise.any([
-          raceMeta(() => this.searchItunes(clean, 6, { timeoutMs: SUGGEST_TIMEOUT_MS, signal })),
-          raceMeta(() => this.searchDeezer(clean, 6, { timeoutMs: SUGGEST_TIMEOUT_MS, signal })),
-        ]);
+        if (getDirectMusicPlugin()) {
+          // En Android consultar YouTube Music directo (con videoId real) y respaldar con iTunes/Deezer si falla o tarda
+          const [ytmRes, metaRes] = await Promise.allSettled([
+            this.searchDirectMusic(clean, 5, { timeoutMs: 1800, signal }),
+            Promise.any([
+              raceMeta(() => this.searchItunes(clean, 5, { timeoutMs: SUGGEST_TIMEOUT_MS, signal })),
+              raceMeta(() => this.searchDeezer(clean, 5, { timeoutMs: SUGGEST_TIMEOUT_MS, signal })),
+            ]),
+          ]);
+          const ytm = ytmRes.status === "fulfilled" ? ytmRes.value : [];
+          const meta = metaRes.status === "fulfilled" ? metaRes.value : [];
+          combined = ytm.length ? ytm : meta;
+        } else {
+          // Web PC: fuente ligera (iTunes / Deezer) con timeout maximo 1.5s y AbortController
+          combined = await Promise.any([
+            raceMeta(() => this.searchItunes(clean, 6, { timeoutMs: SUGGEST_TIMEOUT_MS, signal })),
+            raceMeta(() => this.searchDeezer(clean, 6, { timeoutMs: SUGGEST_TIMEOUT_MS, signal })),
+          ]);
+        }
       } catch (err) {
         if (signal?.aborted) throw createAbortError();
       }
