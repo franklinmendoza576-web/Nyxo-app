@@ -63,6 +63,35 @@ public class NyxoMediaPlugin extends Plugin {
         });
     }
 
+    public static void dispatchPlayerEvent(
+        String type,
+        String requestId,
+        double positionSec,
+        double durationSec,
+        int statusCode,
+        String reason
+    ) {
+        NyxoMediaPlugin plugin = activeInstance;
+        if (plugin == null) return;
+        JSObject payload = new JSObject();
+        payload.put("type", type);
+        if (requestId != null) payload.put("requestId", requestId);
+        if (Double.isFinite(positionSec) && positionSec >= 0.0) payload.put("position", positionSec);
+        if (Double.isFinite(durationSec) && durationSec > 0.0) payload.put("duration", durationSec);
+        if (statusCode > 0) payload.put("statusCode", statusCode);
+        if (reason != null && !reason.isEmpty()) payload.put("reason", reason);
+
+        MAIN_HANDLER.post(() -> {
+            try {
+                WebView wv = plugin.getBridge() != null ? plugin.getBridge().getWebView() : null;
+                if (wv != null) {
+                    wv.resumeTimers();
+                }
+            } catch (Exception ignored) {}
+            plugin.notifyListeners("playerEvent", payload);
+        });
+    }
+
     @PluginMethod
     public void requestNotificationPermission(PluginCall call) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
@@ -104,6 +133,101 @@ public class NyxoMediaPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void loadAndPlay(PluginCall call) {
+        String url = call.getString("url", "");
+        if (url == null || url.trim().isEmpty()) {
+            call.reject("Missing stream url");
+            return;
+        }
+        String userAgent = call.getString("userAgent", "");
+        String requestId = call.getString("requestId", "");
+        boolean autoPlay = Boolean.TRUE.equals(call.getBoolean("autoPlay", true));
+
+        NyxoMediaService.PlaybackSnapshot snap = new NyxoMediaService.PlaybackSnapshot();
+        snap.mediaId = call.getString("mediaId", "");
+        snap.title = call.getString("title", "VynCloud");
+        snap.artist = call.getString("artist", "Offline & Online");
+        snap.album = call.getString("album", "VynCloud");
+        snap.artworkUrl = call.getString("artworkUrl", "");
+        snap.durationSec = safeDurationSec(call.getDouble("duration", 0.0));
+        snap.positionSec = 0.0;
+        snap.isLive = Boolean.TRUE.equals(call.getBoolean("isLive", false));
+        snap.hasTrack = true;
+        snap.playbackState = autoPlay ? "buffering" : "paused";
+        snap.isPlaying = false;
+
+        NyxoMediaService.PendingLoad pending = new NyxoMediaService.PendingLoad(
+            url.trim(),
+            userAgent != null ? userAgent.trim() : "",
+            requestId != null ? requestId : "",
+            autoPlay,
+            snap
+        );
+        NyxoMediaService.updateSnapshot(snap);
+        NyxoMediaService service = NyxoMediaService.getInstance();
+        if (service != null && (!autoPlay || NyxoMediaService.isInForeground())) {
+            service.loadAndPlayFromPlugin(pending);
+        } else {
+            NyxoMediaService.setPendingLoad(pending);
+            startServiceActionSafe(NyxoMediaService.ACTION_LOAD_AND_PLAY);
+        }
+
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void play(PluginCall call) {
+        NyxoMediaService service = NyxoMediaService.getInstance();
+        if (service != null) {
+            service.playFromPlugin();
+        } else {
+            startServiceActionSafe(NyxoMediaService.ACTION_PLAY);
+        }
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void pause(PluginCall call) {
+        NyxoMediaService service = NyxoMediaService.getInstance();
+        if (service != null) {
+            service.pauseFromPlugin();
+        } else {
+            startServiceActionSafe(NyxoMediaService.ACTION_PAUSE);
+        }
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void seekTo(PluginCall call) {
+        long ms = Math.max(0L, Math.round(call.getDouble("ms", 0.0)));
+        NyxoMediaService service = NyxoMediaService.getInstance();
+        if (service != null) {
+            service.seekToFromPlugin(ms);
+        }
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void setVolume(PluginCall call) {
+        float vol = (float) Math.max(0.0, Math.min(1.0, call.getDouble("volume", 1.0)));
+        NyxoMediaService service = NyxoMediaService.getInstance();
+        if (service != null) {
+            service.setVolumeFromPlugin(vol);
+        }
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
     public void updatePlaybackState(PluginCall call) {
         NyxoMediaService.PlaybackSnapshot snap = new NyxoMediaService.PlaybackSnapshot();
         snap.mediaId = call.getString("mediaId", "");
@@ -133,7 +257,7 @@ public class NyxoMediaPlugin extends Plugin {
             service.updateStateFromPlugin(snap);
         } else if (activeOrBuffering) {
             // Requisito While-In-Use Android 14-17: iniciar/promover FGS de inmediato mientras la UI esta en primer plano
-            startMediaServiceSafe();
+            startServiceActionSafe(NyxoMediaService.ACTION_SYNC);
         }
         JSObject ret = new JSObject();
         ret.put("ok", true);
@@ -159,6 +283,7 @@ public class NyxoMediaPlugin extends Plugin {
 
     @PluginMethod
     public void stop(PluginCall call) {
+        NyxoMediaService.setPendingLoad(null);
         Context ctx = getContext();
         try {
             Intent stopIntent = new Intent(ctx, NyxoMediaService.class);
@@ -170,10 +295,10 @@ public class NyxoMediaPlugin extends Plugin {
         call.resolve(ret);
     }
 
-    private void startMediaServiceSafe() {
+    private void startServiceActionSafe(String action) {
         Context ctx = getContext();
         Intent intent = new Intent(ctx, NyxoMediaService.class);
-        intent.setAction(NyxoMediaService.ACTION_SYNC);
+        intent.setAction(action);
         try {
             ContextCompat.startForegroundService(ctx, intent);
         } catch (Throwable ignored) {}

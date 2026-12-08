@@ -580,6 +580,17 @@ export async function probeAudioStreamUrl(url, timeoutMs = 2800, externalSignal 
   }
 }
 
+function formatResolveErrorReason(err) {
+  const msg = String(err?.message || err || "").trim();
+  const codeMatch = msg.match(/\b(403|404|410|429|500|502|503)\b/) || msg.match(/HTTP\s*(\d{3})/i);
+  if (codeMatch) return `Error ${codeMatch[1]}`;
+  if (/timeout|timed out|abort/i.test(msg)) return "Timeout";
+  if (/LOGIN_REQUIRED|bot|Sign in/i.test(msg)) return "Bloqueado (bot check)";
+  if (/network|fetch|resolve|connect/i.test(msg)) return "Sin conexion";
+  if (/Sin stream|empty|No playable|missing streamingData/i.test(msg)) return "Sin stream";
+  return msg ? msg.slice(0, 40) : "Sin stream";
+}
+
 export class NyxoCatalogService {
   constructor(db) {
     this.db = db;
@@ -598,6 +609,7 @@ export class NyxoCatalogService {
     this._instanceScores = getJsonLocalCache(INSTANCE_SCORE_STORAGE_KEY) || {};
     this._poolsRefreshed = false;
     this._poolRefreshPromise = null;
+    this._lastResolveError = "";
   }
 
   warmUpPools() {
@@ -1023,6 +1035,8 @@ export class NyxoCatalogService {
 
     const runResolve = async () => {
       if (externalSignal?.aborted) return null;
+      this._lastResolveError = "";
+      let lastDirectReason = "";
 
       const excludedHosts = new Set((opts.excludeHosts || []).filter(Boolean));
       const directPlugin = getDirectMusicPlugin();
@@ -1039,7 +1053,7 @@ export class NyxoCatalogService {
             forceRefresh: Boolean(opts.verifyFormats),
           });
           const guardPromise = new Promise((_, reject) => {
-            timer = setTimeout(() => reject(new Error("DirectMusic stream timeout")), 5500);
+            timer = setTimeout(() => reject(new Error("Timeout")), 8500);
             if (externalSignal) {
               onAbort = () => reject(createAbortError());
               externalSignal.addEventListener("abort", onAbort, { once: true });
@@ -1052,6 +1066,7 @@ export class NyxoCatalogService {
           if (res?.url && durOk && (dur === 0 || dur >= MIN_FULL_DURATION_SEC)) {
             const winner = {
               url: res.url,
+              streamUserAgent: res.userAgent || "",
               altUrls: Array.isArray(res.altUrls) ? res.altUrls : [],
               duration: dur || expectedDuration,
               source: "ytmusic",
@@ -1061,8 +1076,10 @@ export class NyxoCatalogService {
             this._streamUrlCache.set(vid, { exp: Date.now() + STREAM_CACHE_TTL_MS, info: winner });
             return winner;
           }
+          lastDirectReason = "Sin stream";
         } catch (err) {
           if (externalSignal?.aborted || err?.name === "AbortError") return null;
+          lastDirectReason = formatResolveErrorReason(err);
         } finally {
           clearTimeout(timer);
           if (externalSignal && onAbort) externalSignal.removeEventListener("abort", onAbort);
@@ -1305,6 +1322,7 @@ export class NyxoCatalogService {
         this._streamUrlCache.set(vid, { exp: Date.now() + STREAM_CACHE_TTL_MS, info: winner });
         return winner;
       }
+      this._lastResolveError = lastDirectReason || "Sin stream";
       return null;
     };
 
@@ -1591,6 +1609,7 @@ export class NyxoCatalogService {
             ...track,
             videoId: vid,
             streamUrl: sCached.info.url,
+            streamUserAgent: sCached.info.streamUserAgent || "",
             _altUrls: sCached.info.altUrls || [],
             streamHost: sCached.info.host || "",
             duration: sDur >= MIN_FULL_DURATION_SEC ? sDur : refDur,
@@ -1705,6 +1724,7 @@ export class NyxoCatalogService {
             videoId: vid,
             coverUrl: normalizeCoverUrl(track.coverUrl || info.coverUrl || "", vid),
             streamUrl: info.url,
+            streamUserAgent: info.streamUserAgent || "",
             _altUrls: info.altUrls || [],
             streamHost: info.host || "",
             duration: finalDur >= MIN_FULL_DURATION_SEC ? finalDur : refDur,
@@ -1794,6 +1814,7 @@ export class NyxoCatalogService {
       for (const { c: cand } of ranked.slice(0, 2)) {
         if (batchSignal?.aborted) throw createAbortError();
         let finalStreamUrl = cand.streamUrl;
+        let finalUserAgent = "";
         let finalAltUrls = [];
         let finalHost = "";
         let finalDuration = Number(cand.duration || 0);
@@ -1807,6 +1828,7 @@ export class NyxoCatalogService {
             isPrefetch,
           });
           finalStreamUrl = info?.url || "";
+          finalUserAgent = info?.streamUserAgent || "";
           finalAltUrls = info?.altUrls || [];
           finalHost = info?.host || "";
           if (info?.duration >= MIN_FULL_DURATION_SEC) finalDuration = Number(info.duration);
@@ -1824,6 +1846,7 @@ export class NyxoCatalogService {
             coverUrl: normalizeCoverUrl(track.coverUrl || cand.coverUrl || "", cand.videoId || track.videoId || ""),
             videoId: cand.videoId || track.videoId || "",
             streamUrl: finalStreamUrl,
+            streamUserAgent: finalUserAgent,
             _altUrls: finalAltUrls,
             streamHost: finalHost,
             duration: finalDuration || refDur || track.duration,

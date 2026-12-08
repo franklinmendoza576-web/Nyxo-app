@@ -13,8 +13,6 @@ import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.media.AudioAttributes;
-import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.os.Build;
 import android.os.Handler;
@@ -31,9 +29,20 @@ import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 import androidx.media.session.MediaButtonReceiver;
+import androidx.media3.common.AudioAttributes;
+import androidx.media3.common.C;
+import androidx.media3.common.MediaItem;
+import androidx.media3.common.PlaybackException;
+import androidx.media3.common.Player;
+import androidx.media3.datasource.DefaultDataSource;
+import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.HttpDataSource;
+import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -45,6 +54,7 @@ public class NyxoMediaService extends Service {
     private static final int MAX_ARTWORK_PX = 256;
 
     public static final String ACTION_SYNC = "com.nyxo.musicplayer.action.SYNC";
+    public static final String ACTION_LOAD_AND_PLAY = "com.nyxo.musicplayer.action.LOAD_AND_PLAY";
     public static final String ACTION_PLAY = "com.nyxo.musicplayer.action.PLAY";
     public static final String ACTION_PAUSE = "com.nyxo.musicplayer.action.PAUSE";
     public static final String ACTION_NEXT = "com.nyxo.musicplayer.action.NEXT";
@@ -52,7 +62,7 @@ public class NyxoMediaService extends Service {
     public static final String ACTION_STOP = "com.nyxo.musicplayer.action.STOP";
 
     private static final String MOBILE_UA =
-        "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
+        "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
 
     public static final class PlaybackSnapshot {
         public String mediaId = "";
@@ -68,8 +78,25 @@ public class NyxoMediaService extends Service {
         public boolean hasTrack = false;
     }
 
+    public static final class PendingLoad {
+        public final String url;
+        public final String userAgent;
+        public final String requestId;
+        public final boolean autoPlay;
+        public final PlaybackSnapshot snapshot;
+
+        public PendingLoad(String url, String userAgent, String requestId, boolean autoPlay, PlaybackSnapshot snapshot) {
+            this.url = url;
+            this.userAgent = userAgent;
+            this.requestId = requestId;
+            this.autoPlay = autoPlay;
+            this.snapshot = snapshot;
+        }
+    }
+
     private static volatile NyxoMediaService activeService;
     private static volatile PlaybackSnapshot latestSnapshot = new PlaybackSnapshot();
+    private static volatile PendingLoad pendingLoad;
 
     public static NyxoMediaService getInstance() {
         return activeService;
@@ -86,6 +113,10 @@ public class NyxoMediaService extends Service {
         }
     }
 
+    public static void setPendingLoad(PendingLoad load) {
+        pendingLoad = load;
+    }
+
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService artworkExecutor = Executors.newSingleThreadExecutor();
     private final LruCache<String, Bitmap> artworkCache = new LruCache<>(16);
@@ -94,58 +125,35 @@ public class NyxoMediaService extends Service {
 
     private MediaSessionCompat mediaSession;
     private PowerManager.WakeLock wakeLock;
-    private AudioManager audioManager;
-    private AudioFocusRequest audioFocusRequest;
+    private ExoPlayer exoPlayer;
+    private DefaultHttpDataSource.Factory httpDataSourceFactory;
+
     private volatile boolean isForeground = false;
-    private volatile boolean hasAudioFocus = false;
-    private volatile boolean pausedByTransientFocusLoss = false;
+    private volatile boolean isNativePlayerMode = false;
     private volatile boolean isApplyingPluginState = false;
-    private volatile long lastPlaybackActivationMs = 0L;
+    private volatile String activeStreamRequestId = "";
 
     private Bitmap defaultArtworkBitmap = null;
 
-    private final AudioManager.OnAudioFocusChangeListener audioFocusChangeListener = focusChange -> {
-        if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
-            hasAudioFocus = true;
-            if (pausedByTransientFocusLoss) {
-                pausedByTransientFocusLoss = false;
-                if (!isApplyingPluginState && latestSnapshot != null && latestSnapshot.hasTrack && !latestSnapshot.isPlaying) {
-                    latestSnapshot.isPlaying = true;
-                    latestSnapshot.playbackState = "buffering";
-                    lastPlaybackActivationMs = SystemClock.elapsedRealtime();
-                    refreshMediaStateAndNotification();
-                    promoteForeground();
-                    NyxoMediaPlugin.dispatchMediaEvent("play", null);
-                }
+    private final Runnable progressTicker = new Runnable() {
+        @Override
+        public void run() {
+            if (!isNativePlayerMode || exoPlayer == null) return;
+            int st = exoPlayer.getPlaybackState();
+            if (st == Player.STATE_READY || st == Player.STATE_BUFFERING) {
+                syncSnapshotFromExo();
+                updatePlaybackStateCompat();
+                NyxoMediaPlugin.dispatchPlayerEvent(
+                    "timeupdate",
+                    activeStreamRequestId,
+                    latestSnapshot.positionSec,
+                    latestSnapshot.durationSec,
+                    0,
+                    null
+                );
             }
-            return;
-        }
-        if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-            hasAudioFocus = false;
-            boolean pastWarmup = (SystemClock.elapsedRealtime() - lastPlaybackActivationMs) > 2000L;
-            if (!isApplyingPluginState && pastWarmup && isActivePlaybackState(latestSnapshot)) {
-                pausedByTransientFocusLoss = true;
-                latestSnapshot.isPlaying = false;
-                latestSnapshot.playbackState = "paused";
-                syncWakeLock(false);
-                refreshMediaStateAndNotification();
-                detachForegroundKeepNotification();
-                NyxoMediaPlugin.dispatchMediaEvent("pause", null);
-            }
-            return;
-        }
-        if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
-            hasAudioFocus = false;
-            pausedByTransientFocusLoss = false;
-            // Evitar auto-interrupciones durante el handshake inicial del WebView o actualizaciones desde JS
-            boolean pastWarmup = (SystemClock.elapsedRealtime() - lastPlaybackActivationMs) > 2000L;
-            if (!isApplyingPluginState && pastWarmup && latestSnapshot != null && "playing".equals(latestSnapshot.playbackState)) {
-                latestSnapshot.isPlaying = false;
-                latestSnapshot.playbackState = "paused";
-                syncWakeLock(false);
-                refreshMediaStateAndNotification();
-                detachForegroundKeepNotification();
-                NyxoMediaPlugin.dispatchMediaEvent("pause", null);
+            if (exoPlayer.isPlaying() || exoPlayer.getPlayWhenReady()) {
+                mainHandler.postDelayed(this, 500);
             }
         }
     };
@@ -154,7 +162,10 @@ public class NyxoMediaService extends Service {
         @Override
         public void onReceive(Context context, Intent intent) {
             if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent != null ? intent.getAction() : null)) {
-                if (isActivePlaybackState(latestSnapshot)) {
+                if (isNativePlayerMode && exoPlayer != null) {
+                    exoPlayer.setPlayWhenReady(false);
+                    exoPlayer.pause();
+                } else if (isActivePlaybackState(latestSnapshot)) {
                     latestSnapshot.isPlaying = false;
                     latestSnapshot.playbackState = "paused";
                     syncWakeLock(false);
@@ -173,7 +184,6 @@ public class NyxoMediaService extends Service {
         createNotificationChannel();
         initMediaSession();
         initWakeLock();
-        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         defaultArtworkBitmap = loadFallbackBitmap();
 
         try {
@@ -184,6 +194,209 @@ public class NyxoMediaService extends Service {
                 ContextCompat.RECEIVER_EXPORTED
             );
         } catch (Throwable ignored) {}
+    }
+
+    private void ensureExoPlayer() {
+        if (exoPlayer != null) return;
+        httpDataSourceFactory = new DefaultHttpDataSource.Factory()
+            .setUserAgent(MOBILE_UA)
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(8000)
+            .setReadTimeoutMs(12000);
+        DefaultDataSource.Factory dataSourceFactory = new DefaultDataSource.Factory(this, httpDataSourceFactory);
+
+        AudioAttributes audioAttributes = new AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+            .build();
+
+        exoPlayer = new ExoPlayer.Builder(this)
+            .setMediaSourceFactory(new DefaultMediaSourceFactory(this).setDataSourceFactory(dataSourceFactory))
+            .build();
+        exoPlayer.setAudioAttributes(audioAttributes, true);
+        exoPlayer.setHandleAudioBecomingNoisy(true);
+        exoPlayer.setWakeMode(C.WAKE_MODE_NETWORK);
+
+        exoPlayer.addListener(new Player.Listener() {
+            @Override
+            public void onPlaybackStateChanged(int playbackState) {
+                if (!isNativePlayerMode || exoPlayer == null) return;
+                syncSnapshotFromExo();
+                if (playbackState == Player.STATE_BUFFERING) {
+                    if (exoPlayer.getPlayWhenReady()) {
+                        latestSnapshot.playbackState = "buffering";
+                        latestSnapshot.isPlaying = false;
+                        syncWakeLock(true);
+                        refreshMediaStateAndNotification();
+                        promoteForeground();
+                        NyxoMediaPlugin.dispatchPlayerEvent(
+                            "buffering",
+                            activeStreamRequestId,
+                            latestSnapshot.positionSec,
+                            latestSnapshot.durationSec,
+                            0,
+                            null
+                        );
+                    }
+                } else if (playbackState == Player.STATE_READY) {
+                    boolean active = exoPlayer.getPlayWhenReady() || exoPlayer.isPlaying();
+                    latestSnapshot.playbackState = active ? "playing" : "paused";
+                    latestSnapshot.isPlaying = active;
+                    syncWakeLock(active);
+                    refreshMediaStateAndNotification();
+                    if (active) {
+                        promoteForeground();
+                        startProgressTicker();
+                        NyxoMediaPlugin.dispatchPlayerEvent(
+                            "playing",
+                            activeStreamRequestId,
+                            latestSnapshot.positionSec,
+                            latestSnapshot.durationSec,
+                            0,
+                            null
+                        );
+                    } else {
+                        stopProgressTicker();
+                        detachForegroundKeepNotification();
+                        NyxoMediaPlugin.dispatchPlayerEvent(
+                            "paused",
+                            activeStreamRequestId,
+                            latestSnapshot.positionSec,
+                            latestSnapshot.durationSec,
+                            0,
+                            null
+                        );
+                    }
+                } else if (playbackState == Player.STATE_ENDED) {
+                    stopProgressTicker();
+                    latestSnapshot.playbackState = "paused";
+                    latestSnapshot.isPlaying = false;
+                    syncWakeLock(false);
+                    refreshMediaStateAndNotification();
+                    NyxoMediaPlugin.dispatchPlayerEvent(
+                        "ended",
+                        activeStreamRequestId,
+                        latestSnapshot.positionSec,
+                        latestSnapshot.durationSec,
+                        0,
+                        null
+                    );
+                }
+            }
+
+            @Override
+            public void onIsPlayingChanged(boolean isPlaying) {
+                if (!isNativePlayerMode || exoPlayer == null) return;
+                int st = exoPlayer.getPlaybackState();
+                if (st == Player.STATE_IDLE || st == Player.STATE_ENDED) return;
+                syncSnapshotFromExo();
+                if (!isPlaying && st == Player.STATE_BUFFERING && exoPlayer.getPlayWhenReady()) {
+                    latestSnapshot.playbackState = "buffering";
+                    latestSnapshot.isPlaying = false;
+                    refreshMediaStateAndNotification();
+                    NyxoMediaPlugin.dispatchPlayerEvent(
+                        "buffering",
+                        activeStreamRequestId,
+                        latestSnapshot.positionSec,
+                        latestSnapshot.durationSec,
+                        0,
+                        null
+                    );
+                    return;
+                }
+                latestSnapshot.isPlaying = isPlaying;
+                latestSnapshot.playbackState = isPlaying ? "playing" : "paused";
+                syncWakeLock(isPlaying);
+                refreshMediaStateAndNotification();
+                if (isPlaying) {
+                    promoteForeground();
+                    startProgressTicker();
+                    NyxoMediaPlugin.dispatchPlayerEvent(
+                        "playing",
+                        activeStreamRequestId,
+                        latestSnapshot.positionSec,
+                        latestSnapshot.durationSec,
+                        0,
+                        null
+                    );
+                } else {
+                    stopProgressTicker();
+                    detachForegroundKeepNotification();
+                    NyxoMediaPlugin.dispatchPlayerEvent(
+                        "paused",
+                        activeStreamRequestId,
+                        latestSnapshot.positionSec,
+                        latestSnapshot.durationSec,
+                        0,
+                        null
+                    );
+                }
+            }
+
+            @Override
+            public void onPlayerError(PlaybackException error) {
+                if (!isNativePlayerMode) return;
+                stopProgressTicker();
+                int statusCode = 0;
+                String reason = "Error de reproduccion";
+                Throwable cause = error.getCause();
+                while (cause != null) {
+                    if (cause instanceof HttpDataSource.InvalidResponseCodeException) {
+                        statusCode = ((HttpDataSource.InvalidResponseCodeException) cause).responseCode;
+                        reason = "Error " + statusCode;
+                        break;
+                    }
+                    if (cause instanceof SocketTimeoutException) {
+                        reason = "Timeout";
+                        break;
+                    }
+                    cause = cause.getCause();
+                }
+                if (statusCode == 0 && "Error de reproduccion".equals(reason)) {
+                    if (error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+                        error.errorCode == PlaybackException.ERROR_CODE_TIMEOUT) {
+                        reason = "Timeout";
+                    } else if (error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) {
+                        reason = "Error HTTP";
+                    } else if (error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED) {
+                        reason = "Sin conexion";
+                    } else if (error.getMessage() != null && !error.getMessage().isEmpty()) {
+                        reason = error.getMessage();
+                    }
+                }
+                latestSnapshot.isPlaying = false;
+                latestSnapshot.playbackState = "paused";
+                syncWakeLock(false);
+                refreshMediaStateAndNotification();
+                NyxoMediaPlugin.dispatchPlayerEvent(
+                    "error",
+                    activeStreamRequestId,
+                    latestSnapshot.positionSec,
+                    latestSnapshot.durationSec,
+                    statusCode,
+                    reason
+                );
+            }
+        });
+    }
+
+    private void syncSnapshotFromExo() {
+        if (exoPlayer == null) return;
+        long posMs = Math.max(0L, exoPlayer.getCurrentPosition());
+        long durMs = exoPlayer.getDuration();
+        latestSnapshot.positionSec = posMs / 1000.0;
+        if (durMs != C.TIME_UNSET && durMs > 0L && durMs <= 43200_000L) {
+            latestSnapshot.durationSec = durMs / 1000.0;
+        }
+    }
+
+    private void startProgressTicker() {
+        mainHandler.removeCallbacks(progressTicker);
+        mainHandler.postDelayed(progressTicker, 500);
+    }
+
+    private void stopProgressTicker() {
+        mainHandler.removeCallbacks(progressTicker);
     }
 
     @Override
@@ -200,37 +413,50 @@ public class NyxoMediaService extends Service {
             return START_NOT_STICKY;
         }
 
+        if (ACTION_LOAD_AND_PLAY.equals(action)) {
+            PendingLoad load = pendingLoad;
+            pendingLoad = null;
+            if (load != null) {
+                executeLoadAndPlay(load);
+            } else {
+                applyCurrentState(true);
+            }
+            return START_STICKY;
+        }
+
         if (ACTION_PLAY.equals(action)) {
-            pausedByTransientFocusLoss = false;
-            lastPlaybackActivationMs = SystemClock.elapsedRealtime();
-            ensureAudioFocusIfNeeded();
-            latestSnapshot.isPlaying = true;
-            latestSnapshot.playbackState = "buffering";
-            syncWakeLock(true);
-            refreshMediaStateAndNotification();
-            promoteForeground();
-            NyxoMediaPlugin.dispatchMediaEvent("play", null);
+            if (isNativePlayerMode && exoPlayer != null) {
+                promoteForeground();
+                playExoInternal();
+            } else {
+                latestSnapshot.isPlaying = true;
+                latestSnapshot.playbackState = "buffering";
+                syncWakeLock(true);
+                refreshMediaStateAndNotification();
+                promoteForeground();
+                NyxoMediaPlugin.dispatchMediaEvent("play", null);
+            }
             return START_STICKY;
         }
 
         if (ACTION_PAUSE.equals(action)) {
-            pausedByTransientFocusLoss = false;
-            latestSnapshot.isPlaying = false;
-            latestSnapshot.playbackState = "paused";
-            syncWakeLock(false);
-            if (!isForeground) {
-                promoteForeground();
+            if (isNativePlayerMode && exoPlayer != null) {
+                pauseExoInternal();
+            } else {
+                latestSnapshot.isPlaying = false;
+                latestSnapshot.playbackState = "paused";
+                syncWakeLock(false);
+                if (!isForeground) {
+                    promoteForeground();
+                }
+                refreshMediaStateAndNotification();
+                detachForegroundKeepNotification();
+                NyxoMediaPlugin.dispatchMediaEvent("pause", null);
             }
-            refreshMediaStateAndNotification();
-            detachForegroundKeepNotification();
-            NyxoMediaPlugin.dispatchMediaEvent("pause", null);
             return START_NOT_STICKY;
         }
 
         if (ACTION_NEXT.equals(action)) {
-            pausedByTransientFocusLoss = false;
-            lastPlaybackActivationMs = SystemClock.elapsedRealtime();
-            ensureAudioFocusIfNeeded();
             latestSnapshot.isPlaying = false;
             latestSnapshot.playbackState = "buffering";
             latestSnapshot.positionSec = 0.0;
@@ -242,9 +468,6 @@ public class NyxoMediaService extends Service {
         }
 
         if (ACTION_PREV.equals(action)) {
-            pausedByTransientFocusLoss = false;
-            lastPlaybackActivationMs = SystemClock.elapsedRealtime();
-            ensureAudioFocusIfNeeded();
             latestSnapshot.isPlaying = false;
             latestSnapshot.playbackState = "buffering";
             latestSnapshot.positionSec = 0.0;
@@ -260,14 +483,135 @@ public class NyxoMediaService extends Service {
             return START_NOT_STICKY;
         }
 
-        // ACTION_SYNC: solo actualiza notificacion, MediaSession, WakeLock y primer plano sin rebotar eventos a JS
+        // ACTION_SYNC: solo actualiza notificacion y MediaSession sin rebotar callbacks a JS
         applyCurrentState(true);
         return isActivePlaybackState(latestSnapshot) ? START_STICKY : START_NOT_STICKY;
     }
 
+    public void loadAndPlayFromPlugin(PendingLoad load) {
+        if (load == null) return;
+        mainHandler.post(() -> executeLoadAndPlay(load));
+    }
+
+    public void playFromPlugin() {
+        mainHandler.post(() -> {
+            if (isNativePlayerMode && exoPlayer != null) {
+                promoteForeground();
+                playExoInternal();
+            }
+        });
+    }
+
+    public void pauseFromPlugin() {
+        mainHandler.post(() -> {
+            if (isNativePlayerMode && exoPlayer != null) {
+                pauseExoInternal();
+            }
+        });
+    }
+
+    public void seekToFromPlugin(long positionMs) {
+        mainHandler.post(() -> {
+            if (isNativePlayerMode && exoPlayer != null) {
+                exoPlayer.seekTo(Math.max(0L, positionMs));
+                syncSnapshotFromExo();
+                updatePlaybackStateCompat();
+            }
+        });
+    }
+
+    public void setVolumeFromPlugin(float vol) {
+        float clamped = Math.max(0.0f, Math.min(1.0f, vol));
+        mainHandler.post(() -> {
+            if (exoPlayer != null) {
+                exoPlayer.setVolume(clamped);
+            }
+        });
+    }
+
+    private void executeLoadAndPlay(PendingLoad load) {
+        isApplyingPluginState = true;
+        try {
+            ensureExoPlayer();
+            stopProgressTicker();
+            isNativePlayerMode = true;
+            activeStreamRequestId = load.requestId;
+            latestSnapshot = load.snapshot;
+
+            exoPlayer.stop();
+            exoPlayer.clearMediaItems();
+
+            String ua = (load.userAgent != null && !load.userAgent.isEmpty()) ? load.userAgent : MOBILE_UA;
+            httpDataSourceFactory.setUserAgent(ua);
+
+            ensureArtworkAsync(load.snapshot.mediaId, load.snapshot.artworkUrl);
+            refreshMediaStateAndNotification();
+
+            if (load.autoPlay) {
+                promoteForeground();
+                syncWakeLock(true);
+            } else if (!isForeground) {
+                promoteForeground();
+                detachForegroundKeepNotification();
+            }
+
+            exoPlayer.setMediaItem(MediaItem.fromUri(load.url));
+            exoPlayer.setPlayWhenReady(load.autoPlay);
+            exoPlayer.prepare();
+
+            if (load.autoPlay) {
+                NyxoMediaPlugin.dispatchPlayerEvent("buffering", activeStreamRequestId, 0.0, latestSnapshot.durationSec, 0, null);
+            } else {
+                NyxoMediaPlugin.dispatchPlayerEvent("paused", activeStreamRequestId, 0.0, latestSnapshot.durationSec, 0, null);
+            }
+        } finally {
+            isApplyingPluginState = false;
+        }
+    }
+
+    private void playExoInternal() {
+        if (exoPlayer == null) return;
+        if (exoPlayer.getPlaybackState() == Player.STATE_IDLE) {
+            exoPlayer.prepare();
+        }
+        exoPlayer.setPlayWhenReady(true);
+        exoPlayer.play();
+        if (exoPlayer.getPlaybackState() == Player.STATE_BUFFERING) {
+            latestSnapshot.playbackState = "buffering";
+            latestSnapshot.isPlaying = false;
+            refreshMediaStateAndNotification();
+            NyxoMediaPlugin.dispatchPlayerEvent("buffering", activeStreamRequestId, latestSnapshot.positionSec, latestSnapshot.durationSec, 0, null);
+        }
+    }
+
+    private void pauseExoInternal() {
+        if (exoPlayer == null) return;
+        stopProgressTicker();
+        exoPlayer.setPlayWhenReady(false);
+        exoPlayer.pause();
+        syncSnapshotFromExo();
+        latestSnapshot.isPlaying = false;
+        latestSnapshot.playbackState = "paused";
+        syncWakeLock(false);
+        refreshMediaStateAndNotification();
+        detachForegroundKeepNotification();
+        NyxoMediaPlugin.dispatchPlayerEvent("paused", activeStreamRequestId, latestSnapshot.positionSec, latestSnapshot.durationSec, 0, null);
+    }
+
     public void updateStateFromPlugin(PlaybackSnapshot snap) {
         latestSnapshot = snap;
-        mainHandler.post(() -> applyCurrentState(false));
+        mainHandler.post(() -> {
+            // Al cambiar a modo offline WebView (blob:), detener ExoPlayer nativo sin destruir el servicio
+            if (isNativePlayerMode && exoPlayer != null) {
+                isNativePlayerMode = false;
+                activeStreamRequestId = "";
+                stopProgressTicker();
+                exoPlayer.setPlayWhenReady(false);
+                exoPlayer.stop();
+                exoPlayer.clearMediaItems();
+            }
+            applyCurrentState(false);
+        });
     }
 
     public void updatePositionFromPlugin(
@@ -277,9 +621,9 @@ public class NyxoMediaService extends Service {
         boolean isPlaying,
         String playbackState
     ) {
+        if (isNativePlayerMode) return;
         PlaybackSnapshot snap = latestSnapshot;
         if (mediaId != null && !mediaId.isEmpty() && !mediaId.equals(snap.mediaId)) {
-            // Descartar actualizaciones de posicion atrasadas de una pista anterior
             return;
         }
         boolean durationChanged =
@@ -314,60 +658,11 @@ public class NyxoMediaService extends Service {
         return "playing".equals(snap.playbackState) || "buffering".equals(snap.playbackState) || snap.isPlaying;
     }
 
-    private void ensureAudioFocusIfNeeded() {
-        if (hasAudioFocus || audioManager == null) return;
-        try {
-            int result;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                if (audioFocusRequest == null) {
-                    AudioAttributes attrs = new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build();
-                    audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                        .setAudioAttributes(attrs)
-                        .setAcceptsDelayedFocusGain(false)
-                        .setOnAudioFocusChangeListener(audioFocusChangeListener, mainHandler)
-                        .build();
-                }
-                result = audioManager.requestAudioFocus(audioFocusRequest);
-            } else {
-                result = audioManager.requestAudioFocus(
-                    audioFocusChangeListener,
-                    AudioManager.STREAM_MUSIC,
-                    AudioManager.AUDIOFOCUS_GAIN
-                );
-            }
-            if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-                hasAudioFocus = true;
-            }
-        } catch (Throwable ignored) {}
-    }
-
-    private void abandonAudioFocus() {
-        hasAudioFocus = false;
-        pausedByTransientFocusLoss = false;
-        if (audioManager == null) return;
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                if (audioFocusRequest != null) {
-                    audioManager.abandonAudioFocusRequest(audioFocusRequest);
-                }
-            } else {
-                audioManager.abandonAudioFocus(audioFocusChangeListener);
-            }
-        } catch (Throwable ignored) {}
-    }
-
     private void applyCurrentState(boolean fromStartCommand) {
         isApplyingPluginState = true;
         try {
             PlaybackSnapshot snap = latestSnapshot;
             boolean keepForeground = snap.hasTrack && isActivePlaybackState(snap);
-            if (keepForeground) {
-                lastPlaybackActivationMs = SystemClock.elapsedRealtime();
-                ensureAudioFocusIfNeeded();
-            }
             syncWakeLock(keepForeground);
             ensureArtworkAsync(snap.mediaId, snap.artworkUrl);
             refreshMediaStateAndNotification();
@@ -375,7 +670,6 @@ public class NyxoMediaService extends Service {
             if (keepForeground) {
                 promoteForeground();
             } else if (fromStartCommand && !isForeground) {
-                // Cumplir contrato de startForegroundService antes de desacoplar en pausa
                 promoteForeground();
                 detachForegroundKeepNotification();
             } else if (isForeground) {
@@ -404,35 +698,37 @@ public class NyxoMediaService extends Service {
                 @Override
                 public void onPlay() {
                     if (isApplyingPluginState) return;
-                    pausedByTransientFocusLoss = false;
-                    lastPlaybackActivationMs = SystemClock.elapsedRealtime();
-                    ensureAudioFocusIfNeeded();
-                    latestSnapshot.isPlaying = true;
-                    latestSnapshot.playbackState = "buffering";
-                    syncWakeLock(true);
-                    refreshMediaStateAndNotification();
-                    promoteForeground();
-                    NyxoMediaPlugin.dispatchMediaEvent("play", null);
+                    if (isNativePlayerMode && exoPlayer != null) {
+                        promoteForeground();
+                        playExoInternal();
+                    } else {
+                        latestSnapshot.isPlaying = true;
+                        latestSnapshot.playbackState = "buffering";
+                        syncWakeLock(true);
+                        refreshMediaStateAndNotification();
+                        promoteForeground();
+                        NyxoMediaPlugin.dispatchMediaEvent("play", null);
+                    }
                 }
 
                 @Override
                 public void onPause() {
                     if (isApplyingPluginState) return;
-                    pausedByTransientFocusLoss = false;
-                    latestSnapshot.isPlaying = false;
-                    latestSnapshot.playbackState = "paused";
-                    syncWakeLock(false);
-                    refreshMediaStateAndNotification();
-                    detachForegroundKeepNotification();
-                    NyxoMediaPlugin.dispatchMediaEvent("pause", null);
+                    if (isNativePlayerMode && exoPlayer != null) {
+                        pauseExoInternal();
+                    } else {
+                        latestSnapshot.isPlaying = false;
+                        latestSnapshot.playbackState = "paused";
+                        syncWakeLock(false);
+                        refreshMediaStateAndNotification();
+                        detachForegroundKeepNotification();
+                        NyxoMediaPlugin.dispatchMediaEvent("pause", null);
+                    }
                 }
 
                 @Override
                 public void onSkipToNext() {
                     if (isApplyingPluginState) return;
-                    pausedByTransientFocusLoss = false;
-                    lastPlaybackActivationMs = SystemClock.elapsedRealtime();
-                    ensureAudioFocusIfNeeded();
                     latestSnapshot.isPlaying = false;
                     latestSnapshot.playbackState = "buffering";
                     latestSnapshot.positionSec = 0.0;
@@ -445,9 +741,6 @@ public class NyxoMediaService extends Service {
                 @Override
                 public void onSkipToPrevious() {
                     if (isApplyingPluginState) return;
-                    pausedByTransientFocusLoss = false;
-                    lastPlaybackActivationMs = SystemClock.elapsedRealtime();
-                    ensureAudioFocusIfNeeded();
                     latestSnapshot.isPlaying = false;
                     latestSnapshot.playbackState = "buffering";
                     latestSnapshot.positionSec = 0.0;
@@ -459,10 +752,24 @@ public class NyxoMediaService extends Service {
 
                 @Override
                 public void onSeekTo(long posMs) {
-                    double sec = Math.max(0.0, posMs / 1000.0);
-                    latestSnapshot.positionSec = sec;
-                    updatePlaybackStateCompat();
-                    NyxoMediaPlugin.dispatchMediaEvent("seek", sec);
+                    if (isNativePlayerMode && exoPlayer != null) {
+                        exoPlayer.seekTo(Math.max(0L, posMs));
+                        syncSnapshotFromExo();
+                        updatePlaybackStateCompat();
+                        NyxoMediaPlugin.dispatchPlayerEvent(
+                            "timeupdate",
+                            activeStreamRequestId,
+                            latestSnapshot.positionSec,
+                            latestSnapshot.durationSec,
+                            0,
+                            null
+                        );
+                    } else {
+                        double sec = Math.max(0.0, posMs / 1000.0);
+                        latestSnapshot.positionSec = sec;
+                        updatePlaybackStateCompat();
+                        NyxoMediaPlugin.dispatchMediaEvent("seek", sec);
+                    }
                 }
 
                 @Override
@@ -629,6 +936,7 @@ public class NyxoMediaService extends Service {
                     .setCancelButtonIntent(stopIntent)
             );
         }
+
         return builder.build();
     }
 
@@ -641,7 +949,12 @@ public class NyxoMediaService extends Service {
                 startForeground(NOTIFICATION_ID, notification);
             }
             isForeground = true;
-        } catch (Throwable ignored) {}
+        } catch (Throwable t) {
+            try {
+                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null) nm.notify(NOTIFICATION_ID, notification);
+            } catch (Throwable ignored) {}
+        }
     }
 
     private void detachForegroundKeepNotification() {
@@ -657,7 +970,16 @@ public class NyxoMediaService extends Service {
     }
 
     private void stopAndClearService() {
-        abandonAudioFocus();
+        stopProgressTicker();
+        if (exoPlayer != null) {
+            try {
+                exoPlayer.setPlayWhenReady(false);
+                exoPlayer.stop();
+                exoPlayer.clearMediaItems();
+            } catch (Throwable ignored) {}
+        }
+        isNativePlayerMode = false;
+        activeStreamRequestId = "";
         syncWakeLock(false);
         latestSnapshot.isPlaying = false;
         latestSnapshot.playbackState = "stopped";
@@ -864,11 +1186,17 @@ public class NyxoMediaService extends Service {
     @Override
     public void onDestroy() {
         activeService = null;
+        stopProgressTicker();
+        if (exoPlayer != null) {
+            try {
+                exoPlayer.release();
+            } catch (Throwable ignored) {}
+            exoPlayer = null;
+        }
         try {
             unregisterReceiver(noisyReceiver);
         } catch (Throwable ignored) {}
         syncWakeLock(false);
-        abandonAudioFocus();
         if (mediaSession != null) {
             try {
                 mediaSession.setActive(false);

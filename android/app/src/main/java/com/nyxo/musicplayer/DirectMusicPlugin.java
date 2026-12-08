@@ -49,6 +49,8 @@ public class DirectMusicPlugin extends Plugin {
     private static final String IOS_UA =
         "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 
+    private static final String TVHTML5_UA = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
+
     private static final String WEBVIEW_MOBILE_UA =
         "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
 
@@ -59,7 +61,6 @@ public class DirectMusicPlugin extends Plugin {
 
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private final ConcurrentHashMap<String, CachedStream> streamCache = new ConcurrentHashMap<>();
-    private final LocalStreamProxy localProxy = new LocalStreamProxy();
     private volatile String cachedVisitorData = "";
 
     private static final class CachedStream {
@@ -78,21 +79,18 @@ public class DirectMusicPlugin extends Plugin {
         final int itag;
         final int bitrate;
         final int codecRank;
-        final long contentLength;
 
-        AudioCandidate(String url, String mimeType, int itag, int bitrate, int codecRank, long contentLength) {
+        AudioCandidate(String url, String mimeType, int itag, int bitrate, int codecRank) {
             this.url = url;
             this.mimeType = mimeType;
             this.itag = itag;
             this.bitrate = bitrate;
             this.codecRank = codecRank;
-            this.contentLength = contentLength;
         }
     }
 
     @Override
     protected void handleOnDestroy() {
-        localProxy.shutdown();
         executor.shutdownNow();
         super.handleOnDestroy();
     }
@@ -172,34 +170,22 @@ public class DirectMusicPlugin extends Plugin {
 
         executor.execute(() -> {
             Exception lastErr = null;
-
-            // 1. Cliente principal ANDROID_VR (URLs directas audio/mp4 sin cifrado lento)
-            try {
-                JSObject vrResult = requestPlayerForClient("ANDROID_VR", videoId);
-                if (vrResult != null && !vrResult.optString("url", "").isEmpty()) {
-                    streamCache.put(videoId, new CachedStream(vrResult, System.currentTimeMillis() + STREAM_CACHE_TTL_MS));
-                    call.resolve(vrResult);
-                    return;
+            String[] clientChain = new String[] { "ANDROID_VR", "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "IOS" };
+            for (String clientName : clientChain) {
+                try {
+                    JSObject res = requestPlayerForClient(clientName, videoId);
+                    if (res != null && !res.optString("url", "").isEmpty()) {
+                        streamCache.put(videoId, new CachedStream(res, System.currentTimeMillis() + STREAM_CACHE_TTL_MS));
+                        call.resolve(res);
+                        return;
+                    }
+                } catch (Exception e) {
+                    lastErr = e;
+                    Log.w(TAG, clientName + " fallback for " + videoId + ": " + e.getMessage());
                 }
-            } catch (Exception e) {
-                lastErr = e;
-                Log.w(TAG, "ANDROID_VR fallback to IOS for " + videoId + ": " + e.getMessage());
             }
 
-            // 2. Respaldo automatico IOS 20.10.4
-            try {
-                JSObject iosResult = requestPlayerForClient("IOS", videoId);
-                if (iosResult != null && !iosResult.optString("url", "").isEmpty()) {
-                    streamCache.put(videoId, new CachedStream(iosResult, System.currentTimeMillis() + STREAM_CACHE_TTL_MS));
-                    call.resolve(iosResult);
-                    return;
-                }
-            } catch (Exception e) {
-                lastErr = e;
-                Log.w(TAG, "IOS fallback failed for " + videoId + ": " + e.getMessage());
-            }
-
-            String msg = lastErr != null ? lastErr.getMessage() : "No playable direct stream";
+            String msg = lastErr != null ? lastErr.getMessage() : "Sin stream";
             call.reject("DirectMusic getAudioStream failed: " + msg, lastErr);
         });
     }
@@ -207,8 +193,14 @@ public class DirectMusicPlugin extends Plugin {
     private JSObject requestPlayerForClient(String clientType, String videoId) throws Exception {
         JSONObject client = new JSONObject();
         JSONObject headers = new JSONObject().put("Content-Type", "application/json; charset=UTF-8");
+        JSONObject body = new JSONObject()
+            .put("videoId", videoId)
+            .put("contentCheckOk", true)
+            .put("racyCheckOk", true);
 
+        String clientUa;
         if ("ANDROID_VR".equals(clientType)) {
+            clientUa = ANDROID_VR_UA;
             client
                 .put("clientName", "ANDROID_VR")
                 .put("clientVersion", ANDROID_VR_VERSION)
@@ -223,7 +215,20 @@ public class DirectMusicPlugin extends Plugin {
                 .put("User-Agent", ANDROID_VR_UA)
                 .put("X-Youtube-Client-Name", "28")
                 .put("X-Youtube-Client-Version", ANDROID_VR_VERSION);
+        } else if ("TVHTML5_SIMPLY_EMBEDDED_PLAYER".equals(clientType)) {
+            clientUa = TVHTML5_UA;
+            client
+                .put("clientName", "TVHTML5_SIMPLY_EMBEDDED_PLAYER")
+                .put("clientVersion", "2.0")
+                .put("hl", "es")
+                .put("gl", "US");
+            body.put("thirdParty", new JSONObject().put("embedUrl", "https://www.youtube.com/embed/" + videoId));
+            headers
+                .put("User-Agent", TVHTML5_UA)
+                .put("X-Youtube-Client-Name", "85")
+                .put("X-Youtube-Client-Version", "2.0");
         } else {
+            clientUa = IOS_UA;
             client
                 .put("clientName", "IOS")
                 .put("clientVersion", IOS_VERSION)
@@ -244,15 +249,10 @@ public class DirectMusicPlugin extends Plugin {
             client.put("visitorData", vData);
             headers.put("X-Goog-Visitor-Id", vData);
         }
+        body.put("context", new JSONObject().put("client", client));
 
-        JSONObject body = new JSONObject()
-            .put("context", new JSONObject().put("client", client))
-            .put("videoId", videoId)
-            .put("contentCheckOk", true)
-            .put("racyCheckOk", true);
-
-        int connTimeout = "ANDROID_VR".equals(clientType) ? 2500 : 2800;
-        int readTimeout = "ANDROID_VR".equals(clientType) ? 2800 : 3500;
+        int connTimeout = 2800;
+        int readTimeout = "IOS".equals(clientType) ? 3500 : 2800;
         JSONObject resp = postJson(INNERTUBE_PLAYER_URL, body, headers, connTimeout, readTimeout);
         updateVisitorData(resp);
 
@@ -260,46 +260,38 @@ public class DirectMusicPlugin extends Plugin {
         String status = playability != null ? playability.optString("status", "") : "";
         if (!"OK".equalsIgnoreCase(status)) {
             String reason = playability != null ? playability.optString("reason", status) : status;
-            throw new IllegalStateException(clientType + " status=" + status + " reason=" + reason);
+            throw new IllegalStateException(clientType + " " + status + " " + reason);
         }
 
         JSONObject streamingData = resp.optJSONObject("streamingData");
         if (streamingData == null) {
-            throw new IllegalStateException(clientType + " missing streamingData");
+            throw new IllegalStateException(clientType + " Sin stream");
         }
 
         List<AudioCandidate> candidates = collectAudioCandidates(streamingData);
         if (candidates.isEmpty()) {
-            throw new IllegalStateException(clientType + " no direct audio formats");
+            throw new IllegalStateException(clientType + " Sin stream");
         }
 
         int winningIdx = -1;
-        String clientUa = "ANDROID_VR".equals(clientType) ? ANDROID_VR_UA : IOS_UA;
+        int lastProbeStatus = 0;
         for (int i = 0; i < Math.min(candidates.size(), 3); i++) {
-            if (probeDirectAudioUrl(candidates.get(i).url, clientUa)) {
+            int probeCode = probeDirectAudioStatus(candidates.get(i).url, clientUa);
+            if (probeCode == 200 || probeCode == 206) {
                 winningIdx = i;
                 break;
             }
+            if (probeCode > 0) lastProbeStatus = probeCode;
         }
         if (winningIdx < 0) {
-            throw new IllegalStateException(clientType + " stream candidates rejected probe");
+            String errTxt = lastProbeStatus > 0 ? ("Error " + lastProbeStatus) : "Timeout o rechazo HTTP";
+            throw new IllegalStateException(clientType + " " + errTxt);
         }
 
         AudioCandidate winner = candidates.get(winningIdx);
-        String proxiedPrimary = localProxy.registerStream(winner.url, clientUa, winner.mimeType, winner.contentLength);
-        String finalPrimaryUrl = (proxiedPrimary != null && !proxiedPrimary.isEmpty()) ? proxiedPrimary : winner.url;
-
         JSArray altUrls = new JSArray();
         for (int i = winningIdx + 1; i < candidates.size(); i++) {
-            AudioCandidate alt = candidates.get(i);
-            String altProxied = localProxy.registerStream(alt.url, clientUa, alt.mimeType, alt.contentLength);
-            if (altProxied != null && !altProxied.isEmpty()) {
-                altUrls.put(altProxied);
-            }
-            altUrls.put(alt.url);
-        }
-        if (proxiedPrimary != null && !proxiedPrimary.isEmpty()) {
-            altUrls.put(winner.url);
+            altUrls.put(candidates.get(i).url);
         }
 
         JSONObject details = resp.optJSONObject("videoDetails");
@@ -326,7 +318,8 @@ public class DirectMusicPlugin extends Plugin {
         }
 
         JSObject out = new JSObject();
-        out.put("url", finalPrimaryUrl);
+        out.put("url", winner.url);
+        out.put("userAgent", clientUa);
         out.put("altUrls", altUrls);
         out.put("duration", Math.max(0, durationSec));
         out.put("mimeType", winner.mimeType);
@@ -355,9 +348,8 @@ public class DirectMusicPlugin extends Plugin {
 
                 int itag = fmt.optInt("itag", 0);
                 int bitrate = fmt.optInt("bitrate", 0);
-                long contentLen = parseLongSafe(fmt.optString("contentLength", "0"));
                 int rank = mime.contains("audio/mp4") || mime.contains("mp4a") ? 2 : (mime.contains("audio/webm") || mime.contains("opus") ? 1 : 0);
-                list.add(new AudioCandidate(url, mime, itag, bitrate, rank, contentLen));
+                list.add(new AudioCandidate(url, mime, itag, bitrate, rank));
             }
         }
 
@@ -372,9 +364,8 @@ public class DirectMusicPlugin extends Plugin {
                     if (url.isEmpty() || !seenUrls.add(url)) continue;
                     int itag = fmt.optInt("itag", 0);
                     int bitrate = fmt.optInt("bitrate", 0);
-                    long contentLen = parseLongSafe(fmt.optString("contentLength", "0"));
                     int rank = mime.contains("mp4") ? 1 : 0;
-                    list.add(new AudioCandidate(url, mime, itag, bitrate, rank, contentLen));
+                    list.add(new AudioCandidate(url, mime, itag, bitrate, rank));
                 }
             }
         }
@@ -406,8 +397,8 @@ public class DirectMusicPlugin extends Plugin {
         return list;
     }
 
-    private boolean probeDirectAudioUrl(String streamUrl, String ua) {
-        if (streamUrl == null || streamUrl.isEmpty()) return false;
+    private int probeDirectAudioStatus(String streamUrl, String ua) {
+        if (streamUrl == null || streamUrl.isEmpty()) return 0;
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(streamUrl).openConnection();
@@ -418,17 +409,17 @@ public class DirectMusicPlugin extends Plugin {
             conn.setRequestProperty("Range", "bytes=0-1");
             conn.setRequestProperty("User-Agent", (ua != null && !ua.isEmpty()) ? ua : WEBVIEW_MOBILE_UA);
             int code = conn.getResponseCode();
-            if (code >= 400) return false;
+            if (code >= 400) return code;
             String ct = conn.getContentType();
             if (ct != null) {
                 String lower = ct.toLowerCase(Locale.US);
                 if (lower.startsWith("text/") || lower.contains("html") || lower.contains("json")) {
-                    return false;
+                    return 415;
                 }
             }
-            return true;
+            return code;
         } catch (Exception ignored) {
-            return false;
+            return 0;
         } finally {
             if (conn != null) conn.disconnect();
         }

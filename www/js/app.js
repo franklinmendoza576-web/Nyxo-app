@@ -94,6 +94,9 @@ class NyxoApp {
     this.isBuffering = false;
     this.isPreparingTrack = false;
     this.isResolvingTrack = false;
+    this.usingNativeExo = false;
+    this.nativeCurrentPosSec = 0;
+    this.lastPlayErrorReason = "";
     this.shouldPlay = false;
     this.desiredPlaying = false;
     this.hasLoadedMetadataForCurrentTrack = false;
@@ -260,8 +263,13 @@ class NyxoApp {
       });
       el.addEventListener("change", () => {
         this.isSeeking = false;
-        if (this.currentTrack && !this.currentTrack.isLive && Number.isFinite(this.audio.duration)) {
-          this.audio.currentTime = Number(el.value);
+        const targetSec = Number(el.value);
+        if (this.usingNativeExo && this.currentTrack && !this.currentTrack.isLive) {
+          this.nativeCurrentPosSec = targetSec;
+          const media = globalThis.Capacitor?.Plugins?.NyxoMedia;
+          if (media?.seekTo) Promise.resolve(media.seekTo({ ms: Math.round(targetSec * 1000) })).catch(() => {});
+        } else if (this.currentTrack && !this.currentTrack.isLive && Number.isFinite(this.audio.duration)) {
+          this.audio.currentTime = targetSec;
           this.syncNativePosition(true);
         }
       });
@@ -272,6 +280,7 @@ class NyxoApp {
       this.volume = Number(e.target.value);
       this.muted = this.volume === 0;
       this.audio.volume = this.volume;
+      this.syncNativeVolume(this.muted ? 0 : this.volume);
       syncRangeFill(e.target);
       this.db.setSetting("volume", String(this.volume));
       this.updateChrome();
@@ -280,7 +289,9 @@ class NyxoApp {
       this.cancelFade();
       this.muted = !this.muted;
       this.audio.muted = this.muted;
-      if (!this.muted) this.audio.volume = Math.max(0.05, Number(this.volume) || 0.85);
+      const targetVol = this.muted ? 0 : Math.max(0.05, Number(this.volume) || 0.85);
+      if (!this.muted) this.audio.volume = targetVol;
+      this.syncNativeVolume(targetVol);
       this.updateChrome();
     });
 
@@ -390,6 +401,59 @@ class NyxoApp {
     }
   }
 
+  hasNativeExo() {
+    const media = globalThis.Capacitor?.Plugins?.NyxoMedia;
+    return Boolean(media && globalThis.Capacitor?.isNativePlatform?.() && typeof media.loadAndPlay === "function");
+  }
+
+  shouldUseNativeExo(track, audioBlob = null) {
+    if (!this.hasNativeExo() || !track) return false;
+    if (audioBlob || track.hasOfflineBlob) return false;
+    const u = String(track.streamUrl || "");
+    if (u.startsWith("blob:") || u.startsWith("data:")) return false;
+    return true;
+  }
+
+  syncNativeVolume(vol) {
+    if (!this.usingNativeExo) return;
+    const media = globalThis.Capacitor?.Plugins?.NyxoMedia;
+    if (media?.setVolume) {
+      Promise.resolve(media.setVolume({ volume: Math.max(0, Math.min(1, Number(vol))) })).catch(() => {});
+    }
+  }
+
+  syncTimeUi(cur, dur) {
+    document.getElementById("posTime").textContent = fmtTime(cur);
+    document.getElementById("npPosTime").textContent = fmtTime(cur);
+    document.getElementById("durTime").textContent = fmtTime(dur);
+    document.getElementById("npDurTime").textContent = fmtTime(dur);
+    const max = Math.max(1, dur);
+    const seekRangeEl = document.getElementById("seekRange");
+    const npSeekRangeEl = document.getElementById("npSeekRange");
+    seekRangeEl.max = String(max);
+    seekRangeEl.value = String(Math.min(max, cur));
+    npSeekRangeEl.max = String(max);
+    npSeekRangeEl.value = String(Math.min(max, cur));
+    syncRangeFill(seekRangeEl);
+    syncRangeFill(npSeekRangeEl);
+  }
+
+  syncTrackDurationUi(dur) {
+    if (!Number.isFinite(dur) || dur <= 0) return;
+    document.getElementById("durTime").textContent = fmtTime(dur);
+    document.getElementById("npDurTime").textContent = fmtTime(dur);
+    const curPos = this.usingNativeExo ? this.nativeCurrentPosSec : Number(this.audio.currentTime || 0);
+    const max = Math.max(1, dur);
+    const seekRangeEl = document.getElementById("seekRange");
+    const npSeekRangeEl = document.getElementById("npSeekRange");
+    seekRangeEl.max = String(max);
+    npSeekRangeEl.max = String(max);
+    seekRangeEl.value = String(Math.min(max, curPos));
+    npSeekRangeEl.value = String(Math.min(max, curPos));
+    syncRangeFill(seekRangeEl);
+    syncRangeFill(npSeekRangeEl);
+  }
+
   cleanupPendingPlaybackWaiters() {
     if (this._pendingReadyCleanup) {
       try {
@@ -406,18 +470,18 @@ class NyxoApp {
   }
 
   async executeSingleAudioPlay(reqId, targetVol, fadeIn = false) {
-    if (reqId !== this.playRequestId || !this.shouldPlay) return;
+    if (reqId !== this.playRequestId || !this.shouldPlay || this.usingNativeExo) return;
     try {
       this.audio.volume = fadeIn && !this.muted ? 0.04 : targetVol;
       await this.audio.play();
-      if (reqId !== this.playRequestId || !this.shouldPlay) return;
+      if (reqId !== this.playRequestId || !this.shouldPlay || this.usingNativeExo) return;
       if (fadeIn && !this.muted) {
         this.fadeVolume(targetVol, 300);
       } else {
         this.audio.volume = targetVol;
       }
     } catch (err) {
-      if (reqId !== this.playRequestId) return;
+      if (reqId !== this.playRequestId || this.usingNativeExo) return;
       if (this.activeBlobRef && !this.blobFallbackUsed) {
         await this.retryLocalBlobAsDataUrl(reqId);
       } else if (err?.name !== "AbortError") {
@@ -432,58 +496,15 @@ class NyxoApp {
     }
   }
 
-  async armPlaybackStart(reqId, targetVol, fadeIn = false, maxWaitMs = 2000) {
+  async armPlaybackStart(reqId, targetVol, fadeIn = false) {
     this.cleanupPendingPlaybackWaiters();
     this.audio.preload = "auto";
-    if (reqId !== this.playRequestId || !this.shouldPlay) return;
-
-    this.isBuffering = true;
+    if (reqId !== this.playRequestId || !this.shouldPlay || this.usingNativeExo) return;
+    this.isBuffering = this.audio.readyState < 3;
     this.updateChrome();
-    void this.syncNativePlaybackState("buffering", reqId);
-
-    if (this.audio.readyState >= 3) {
-      await this.executeSingleAudioPlay(reqId, targetVol, fadeIn);
-      return;
-    }
-
-    this._awaitingCanPlayReqId = reqId;
-    await new Promise((resolve) => {
-      let settled = false;
-      let timer = null;
-      const cleanup = () => {
-        if (settled) return;
-        settled = true;
-        if (timer) {
-          clearTimeout(timer);
-          timer = null;
-        }
-        this.audio.removeEventListener("canplay", onReady);
-        this.audio.removeEventListener("canplaythrough", onReady);
-        this.audio.removeEventListener("error", onAbort);
-        if (this._pendingReadyCleanup === cleanup) this._pendingReadyCleanup = null;
-        if (this._awaitingCanPlayReqId === reqId) this._awaitingCanPlayReqId = 0;
-        resolve();
-      };
-      const onReady = () => {
-        if (Number(this.audio.dataset.requestId || 0) !== reqId || reqId !== this.playRequestId) {
-          cleanup();
-          return;
-        }
-        cleanup();
-      };
-      const onAbort = () => cleanup();
-
-      this._pendingReadyCleanup = cleanup;
-      this.audio.addEventListener("canplay", onReady);
-      this.audio.addEventListener("canplaythrough", onReady);
-      this.audio.addEventListener("error", onAbort);
-      timer = setTimeout(cleanup, maxWaitMs);
-    });
-
-    if (reqId !== this.playRequestId || !this.shouldPlay || this.audio.error) return;
-    if (this.audio.paused) {
-      await this.executeSingleAudioPlay(reqId, targetVol, fadeIn);
-    }
+    void this.syncNativePlaybackState(this.isBuffering ? "buffering" : "playing", reqId);
+    // Iniciar audio.play() de inmediato sin bloqueos por espera de canplay/readyState
+    await this.executeSingleAudioPlay(reqId, targetVol, fadeIn);
   }
 
   bindAudio() {
@@ -579,7 +600,7 @@ class NyxoApp {
     });
 
     this.audio.addEventListener("timeupdate", () => {
-      if (this.audio.dataset.requestId !== String(this.playRequestId)) return;
+      if (this.usingNativeExo || this.audio.dataset.requestId !== String(this.playRequestId)) return;
       if (this.stalledWatchdog && Number(this.audio.readyState || 0) >= 3) {
         this.clearStalledWatchdog();
       }
@@ -590,19 +611,7 @@ class NyxoApp {
           ? this.audio.duration
           : 0;
       const dur = audioDur || Number(this.currentTrack.catalogDuration || this.currentTrack.duration || 0);
-      document.getElementById("posTime").textContent = fmtTime(cur);
-      document.getElementById("npPosTime").textContent = fmtTime(cur);
-      document.getElementById("durTime").textContent = fmtTime(dur);
-      document.getElementById("npDurTime").textContent = fmtTime(dur);
-      const max = Math.max(1, dur);
-      const seekRangeEl = document.getElementById("seekRange");
-      const npSeekRangeEl = document.getElementById("npSeekRange");
-      seekRangeEl.max = String(max);
-      seekRangeEl.value = String(Math.min(max, cur));
-      npSeekRangeEl.max = String(max);
-      npSeekRangeEl.value = String(Math.min(max, cur));
-      syncRangeFill(seekRangeEl);
-      syncRangeFill(npSeekRangeEl);
+      this.syncTimeUi(cur, dur);
       this.syncNativePosition(false);
     });
 
@@ -810,12 +819,38 @@ class NyxoApp {
       const qSlot = this.findQueueIndexByUid(merged.queueUid);
       if (qSlot >= 0) this.queue[qSlot] = merged;
       this.isResolvingTrack = false;
-      this.isPreparingTrack = true;
       const targetVol = this.muted ? 0 : Math.max(0.05, Number(this.volume) || 0.85);
+      // Liberar el candado antes de cargar la URL alternativa para permitir avanzar si vuelve a fallar
+      this._recoveringReqId = 0;
+
+      if (this.shouldUseNativeExo(merged, null)) {
+        this.usingNativeExo = true;
+        this.audio.dataset.requestId = "";
+        const media = globalThis.Capacitor?.Plugins?.NyxoMedia;
+        this.isBuffering = Boolean(this.shouldPlay);
+        this.updateChrome();
+        this.syncNativeVolume(targetVol);
+        await media.loadAndPlay({
+          url: nextSrc,
+          userAgent: merged.streamUserAgent || "",
+          title: merged.title || "VynCloud",
+          artist: merged.artist || "Offline & Online",
+          album: merged.album || "VynCloud",
+          artworkUrl: await this.resolveNativeArtworkUrl(merged),
+          duration: this.getSafeNativeDurationSec(merged),
+          mediaId: this.getNativeMediaId(merged),
+          requestId: String(reqId),
+          isLive: Boolean(merged.isLive),
+          autoPlay: Boolean(this.shouldPlay),
+        });
+        return;
+      }
+
+      this.usingNativeExo = false;
+      this.isPreparingTrack = true;
       this.audio.preload = "auto";
       this.audio.volume = targetVol;
-      // Liberar el candado antes de asignar audio.src para permitir que un 'error' inmediato avance al siguiente respaldo
-      this._recoveringReqId = 0;
+      this.audio.dataset.requestId = String(reqId);
       this.audio.src = nextSrc;
       this.audio.load();
       this.isPreparingTrack = false;
@@ -826,11 +861,14 @@ class NyxoApp {
     };
 
     try {
+      if (reason && reason !== "error" && reason !== "stalled") {
+        this.lastPlayErrorReason = String(reason);
+      }
       const cur = this.currentTrack;
       const triedUrls = new Set([...(cur._triedUrls || []), cur.streamUrl].filter(Boolean));
       const excludeHosts = [...new Set([...(cur._excludeHosts || []), ...(cur.streamHost ? [cur.streamHost] : [])])];
 
-      // 1. Probar siguiente URL compatible / proxy (audio/mp4 -> local=true -> audio/webm) del mismo candidato
+      // 1. Probar siguiente URL compatible / proxy disponible antes de buscar otros servidores
       const remainingAlts = (cur._altUrls || []).filter((u) => u && !triedUrls.has(u));
       if (remainingAlts.length) {
         const nextUrl = remainingAlts[0];
@@ -868,6 +906,7 @@ class NyxoApp {
             {
               ...cur,
               ...fresh,
+              streamUserAgent: fresh.streamUserAgent || "",
               _usedCachedStream: false,
               _cacheRefreshedOnce: true,
               _triedUrls: [...triedUrls, fresh.streamUrl],
@@ -876,9 +915,10 @@ class NyxoApp {
           );
           return;
         }
+        if (this.catalog._lastResolveError) this.lastPlayErrorReason = this.catalog._lastResolveError;
       }
 
-      // 3. Reintentar el mismo videoId en servidores de respaldo / oleada 2
+      // 3. Reintentar el mismo videoId en servidores de respaldo (Piped/Invidious) excluyendo cliente fallido
       if (!cur._sameVidServerRetried && (cur.videoId || String(cur.id || "").startsWith("yt:"))) {
         this.catalog.invalidateStreamCache(cur);
         this.isResolvingTrack = true;
@@ -899,6 +939,7 @@ class NyxoApp {
             {
               ...cur,
               ...sameVidAlt,
+              streamUserAgent: sameVidAlt.streamUserAgent || "",
               _sameVidServerRetried: true,
               _excludeHosts: excludeHosts,
               _triedUrls: [...triedUrls, sameVidAlt.streamUrl],
@@ -907,6 +948,7 @@ class NyxoApp {
           );
           return;
         }
+        if (this.catalog._lastResolveError) this.lastPlayErrorReason = this.catalog._lastResolveError;
       }
 
       // 4. Busqueda de rescate con videoId alternativo (hasta 2 intentos respetando anti-remix y +-15s)
@@ -933,6 +975,7 @@ class NyxoApp {
             {
               ...cur,
               ...rescued,
+              streamUserAgent: rescued.streamUserAgent || "",
               _rescueCount: rescueCount + 1,
               _excludeVideoIds: excludedVids,
               _triedUrls: [...triedUrls, rescued.streamUrl],
@@ -941,16 +984,18 @@ class NyxoApp {
           );
           return;
         }
+        if (this.catalog._lastResolveError) this.lastPlayErrorReason = this.catalog._lastResolveError;
       }
 
-      // 5. Respaldo final con descarga directa si fallo el streaming progresivo (<audio> decode/range error)
-      if (!cur._blobBackupTried && cur.streamUrl && reason === "error") {
+      // 5. Respaldo final con descarga directa en blob si el error no fue 403/404 ni stall
+      if (!cur._blobBackupTried && cur.streamUrl && reason !== "stalled" && !/403|404/.test(String(this.lastPlayErrorReason || ""))) {
         this.currentTrack = { ...cur, _blobBackupTried: true };
         try {
           const { blob, mimeType } = await downloadBlobWithFallback(cur.streamUrl, 12000);
           if (reqId === this.playRequestId && blob?.size > 4000) {
             const safeBlob = new Blob([await blob.arrayBuffer()], { type: inferAudioMime(cur.streamUrl, mimeType) });
             if (reqId !== this.playRequestId) return;
+            this.usingNativeExo = false;
             this.activeBlobRef = safeBlob;
             this.blobFallbackUsed = false;
             this.hasLoadedMetadataForCurrentTrack = false;
@@ -961,9 +1006,11 @@ class NyxoApp {
             this.audio.preload = "auto";
             this.audio.volume = targetVol;
             this._recoveringReqId = 0;
+            this.audio.dataset.requestId = String(reqId);
             this.audio.src = this.activeObjectUrl;
             this.audio.load();
             this.isPreparingTrack = false;
+            this.syncNativePlaybackState("buffering", reqId, this.currentTrack);
             if (this.shouldPlay) {
               await this.armPlaybackStart(reqId, targetVol, false);
             }
@@ -1783,7 +1830,11 @@ class NyxoApp {
             (t.queueUid && this.currentTrack.queueUid
               ? t.queueUid === this.currentTrack.queueUid
               : this.currentTrack.id === t.id);
-        const isPlay = isActive && !this.audio.paused && !this.isBuffering && !this.isResolvingTrack;
+        const isPlay =
+          isActive &&
+          (this.usingNativeExo
+            ? this.shouldPlay && !this.isBuffering && !this.isResolvingTrack
+            : !this.audio.paused && !this.isBuffering && !this.isResolvingTrack);
         const isDl = this.downloadingIds.has(t.id);
         const statusClass = t.isLive ? "live" : t.hasOfflineBlob ? "offline" : "online";
         const statusTxt = t.isLive ? "En vivo" : t.hasOfflineBlob ? "● Offline" : "Online";
@@ -1875,7 +1926,7 @@ class NyxoApp {
 
   async playFromList(track, listTracks) {
     this.unlockAudio();
-    if (this.currentTrack && this.currentTrack.id === track.id && this.audio.src) {
+    if (this.currentTrack && this.currentTrack.id === track.id && (this.usingNativeExo || this.audio.src)) {
       await this.togglePlayPause();
       return;
     }
@@ -1920,6 +1971,8 @@ class NyxoApp {
     this.isResolvingTrack = false;
     this.isPreparingTrack = false;
     const failedTitle = this.currentTrack?.title || "pista";
+    const why = this.lastPlayErrorReason || this.catalog?._lastResolveError || "Sin stream";
+    console.warn("[VynCloud] Error al cargar pista:", failedTitle, why);
     const maxErrors = Math.min(3, Math.max(1, this.queue.length));
     const offOnly = this.offlineMode || !navigator.onLine;
     let nextIdx = this.queueIndex + 1;
@@ -1927,7 +1980,7 @@ class NyxoApp {
       nextIdx++;
     }
     if (this.consecutivePlayErrors < maxErrors && nextIdx >= 0 && nextIdx < this.queue.length) {
-      this.showToast(`No se pudo cargar '${failedTitle}'; saltando a la siguiente.`, true);
+      this.showToast(`No se pudo cargar '${failedTitle}' (${why}); saltando a la siguiente.`, true);
       await this.playQueueIndex(nextIdx, { autoPlay: true });
       return;
     }
@@ -1935,19 +1988,26 @@ class NyxoApp {
     this.desiredPlaying = false;
     this.cleanupPendingPlaybackWaiters();
     this.updateChrome();
-    void this.syncNativePlaybackState("paused", this.playRequestId, this.currentTrack);
-    this.showToast(`No se pudo cargar '${failedTitle}'. Elige otra cancion.`, true);
+    if (this.usingNativeExo) {
+      const media = globalThis.Capacitor?.Plugins?.NyxoMedia;
+      if (media?.pause) Promise.resolve(media.pause()).catch(() => {});
+    } else {
+      void this.syncNativePlaybackState("paused", this.playRequestId, this.currentTrack);
+    }
+    this.showToast(`No se pudo cargar '${failedTitle}' (${why}). Elige otra cancion.`, true);
   }
 
   async playQueueIndex(idx, opts = { autoPlay: true }) {
     if (!this.queue.length || idx < 0 || idx >= this.queue.length) return;
     const autoPlay = opts?.autoPlay !== undefined ? Boolean(opts.autoPlay) : true;
-    const wasPlaying = !this.audio.paused && Boolean(this.audio.src);
+    const wasPlaying = this.usingNativeExo ? this.shouldPlay : (!this.audio.paused && Boolean(this.audio.src));
     this.unlockAudio(wasPlaying);
     const playRequestId = ++this.playRequestId;
     this.cleanupPendingPlaybackWaiters();
     this.shouldPlay = autoPlay;
     this.desiredPlaying = autoPlay;
+    this.nativeCurrentPosSec = 0;
+    this.lastPlayErrorReason = "";
     this._recoveringReqId = 0;
     this._hasStartedPlayingReqId = 0;
     this.cancelActivePrefetch();
@@ -2068,6 +2128,7 @@ class NyxoApp {
     const targetVol = this.muted ? 0 : Math.max(0.05, Number(this.volume) || 0.85);
 
     if (audioBlob) {
+      this.usingNativeExo = false;
       await fadeOutPromise;
       if (playRequestId !== this.playRequestId) return;
       this.isPreparingTrack = true;
@@ -2133,6 +2194,7 @@ class NyxoApp {
         }
         this.isResolvingTrack = false;
         if (!resolved || !resolved.streamUrl) {
+          if (this.catalog._lastResolveError) this.lastPlayErrorReason = this.catalog._lastResolveError;
           this.cancelFade();
           await this.advanceAfterPlaybackError();
           return;
@@ -2163,7 +2225,44 @@ class NyxoApp {
         await fadeOutPromise;
         if (playRequestId !== this.playRequestId) return;
       }
-      // Streaming directo progresivo en <audio> sin esperar descarga completa del blob
+
+      if (this.shouldUseNativeExo(track, null)) {
+        // Reproduccion online / file:// nativa en Media3 ExoPlayer sin proxy HTTP ni bloqueo WebView
+        this.usingNativeExo = true;
+        this.audio.dataset.requestId = "";
+        this.isPreparingTrack = false;
+        this.updateChrome();
+        if (this.currentView === "now_playing" || this.currentView === "queue") await this.renderCurrentView();
+        if (playRequestId !== this.playRequestId) return;
+        const media = globalThis.Capacitor?.Plugins?.NyxoMedia;
+        this.syncNativeVolume(targetVol);
+        try {
+          await media.loadAndPlay({
+            url: track.streamUrl,
+            userAgent: track.streamUserAgent || "",
+            title: track.title || "VynCloud",
+            artist: track.artist || "Offline & Online",
+            album: track.album || "VynCloud",
+            artworkUrl: await this.resolveNativeArtworkUrl(track),
+            duration: this.getSafeNativeDurationSec(track),
+            mediaId: this.getNativeMediaId(track),
+            requestId: String(playRequestId),
+            isLive: Boolean(track.isLive),
+            autoPlay: Boolean(autoPlay && this.shouldPlay),
+          });
+        } catch (exoErr) {
+          this.lastPlayErrorReason = String(exoErr?.message || "Error ExoPlayer");
+          await this.tryRecoverAudioPlayback(playRequestId, this.lastPlayErrorReason);
+          return;
+        }
+        if (this.autoplay && !this.offlineMode && !track.isLive && this.queue.length - Math.max(0, this.queueIndex) <= 3) {
+          this.fetchAutoplayMore(track);
+        }
+        return;
+      }
+
+      // Modo HTML5 <audio> para navegador Web de PC o respaldos Web
+      this.usingNativeExo = false;
       this.isPreparingTrack = true;
       this.audio.dataset.requestId = String(playRequestId);
       this.audio.volume = wasPlaying && !this.muted ? 0.04 : targetVol;
@@ -2289,21 +2388,32 @@ class NyxoApp {
       else await this.switchView("explore");
       return;
     }
-    const isActivelyLoading =
-      this.shouldPlay &&
-      (this.isResolvingTrack || this.isBuffering || this._awaitingCanPlayReqId === this.playRequestId);
+    if (this.usingNativeExo) {
+      const media = globalThis.Capacitor?.Plugins?.NyxoMedia;
+      const activeNow = Boolean(this.shouldPlay || this.isBuffering || this.isResolvingTrack);
+      if (activeNow) {
+        this.shouldPlay = false;
+        this.desiredPlaying = false;
+        this.isBuffering = false;
+        this.isResolvingTrack = false;
+        this.updateChrome();
+        if (media?.pause) Promise.resolve(media.pause()).catch(() => {});
+      } else {
+        this.shouldPlay = true;
+        this.desiredPlaying = true;
+        this.isBuffering = true;
+        this.updateChrome();
+        if (media?.play) Promise.resolve(media.play()).catch(() => {});
+      }
+      return;
+    }
+
+    const isActivelyLoading = this.shouldPlay && (this.isResolvingTrack || this.isBuffering);
     if (this.audio.paused && !isActivelyLoading) {
       this.shouldPlay = true;
       this.desiredPlaying = true;
       const targetVol = this.muted ? 0 : Math.max(0.05, Number(this.volume) || 0.85);
-      if (this.audio.readyState >= 3) {
-        this.isBuffering = false;
-        this.updateChrome();
-        void this.syncNativePlaybackState("playing", this.playRequestId);
-        await this.executeSingleAudioPlay(this.playRequestId, targetVol, false);
-      } else {
-        await this.armPlaybackStart(this.playRequestId, targetVol, false);
-      }
+      await this.armPlaybackStart(this.playRequestId, targetVol, false);
     } else {
       this.shouldPlay = false;
       this.desiredPlaying = false;
@@ -2318,15 +2428,27 @@ class NyxoApp {
 
   async playPrevious() {
     this.unlockAudio();
-    if (this.currentTrack && !this.currentTrack.isLive && this.audio.currentTime > 3) {
-      this.audio.currentTime = 0;
-      if (this.audio.paused) {
-        this.shouldPlay = true;
-        this.desiredPlaying = true;
-        const targetVol = this.muted ? 0 : Math.max(0.05, Number(this.volume) || 0.85);
-        await this.armPlaybackStart(this.playRequestId, targetVol, false);
+    const curSec = this.usingNativeExo ? Number(this.nativeCurrentPosSec || 0) : Number(this.audio.currentTime || 0);
+    if (this.currentTrack && !this.currentTrack.isLive && curSec > 3) {
+      if (this.usingNativeExo) {
+        this.nativeCurrentPosSec = 0;
+        const media = globalThis.Capacitor?.Plugins?.NyxoMedia;
+        if (media?.seekTo) Promise.resolve(media.seekTo({ ms: 0 })).catch(() => {});
+        if (!this.shouldPlay) {
+          this.shouldPlay = true;
+          this.desiredPlaying = true;
+          if (media?.play) Promise.resolve(media.play()).catch(() => {});
+        }
+      } else {
+        this.audio.currentTime = 0;
+        if (this.audio.paused) {
+          this.shouldPlay = true;
+          this.desiredPlaying = true;
+          const targetVol = this.muted ? 0 : Math.max(0.05, Number(this.volume) || 0.85);
+          await this.armPlaybackStart(this.playRequestId, targetVol, false);
+        }
+        this.syncNativePosition(true);
       }
-      this.syncNativePosition(true);
       return;
     }
     if (!this.queue.length) return;
@@ -2354,6 +2476,9 @@ class NyxoApp {
       this.shouldPlay = false;
       this.desiredPlaying = false;
       this.cleanupPendingPlaybackWaiters();
+      if (this.usingNativeExo) {
+        Promise.resolve(globalThis.Capacitor?.Plugins?.NyxoMedia?.pause?.()).catch(() => {});
+      }
       this.audio.pause();
       this.updateChrome();
       return;
@@ -2389,6 +2514,9 @@ class NyxoApp {
         this.shouldPlay = false;
         this.desiredPlaying = false;
         this.cleanupPendingPlaybackWaiters();
+        if (this.usingNativeExo) {
+          Promise.resolve(globalThis.Capacitor?.Plugins?.NyxoMedia?.pause?.()).catch(() => {});
+        }
         this.audio.pause();
         this.updateChrome();
         return;
@@ -2690,6 +2818,86 @@ class NyxoApp {
           : (evt, cb) => globalThis.Capacitor?.addListener?.("NyxoMedia", evt, cb);
       if (!addListener) return;
 
+      addListener("playerEvent", async (ev) => {
+        try {
+          const reqId = Number(ev?.requestId || 0);
+          if (!this.usingNativeExo || !reqId || reqId !== this.playRequestId) return;
+          const type = ev?.type;
+          if (type === "buffering") {
+            this.isBuffering = true;
+            this.isResolvingTrack = false;
+            this.updateChrome();
+          } else if (type === "playing") {
+            this._hasStartedPlayingReqId = reqId;
+            this.consecutivePlayErrors = 0;
+            this.isBuffering = false;
+            this.isResolvingTrack = false;
+            this.isPreparingTrack = false;
+            this.shouldPlay = true;
+            this.desiredPlaying = true;
+            const evDur = Number(ev?.duration || 0);
+            if (Number.isFinite(evDur) && evDur > 0 && evDur <= 43200 && this.currentTrack && !this.currentTrack.isLive) {
+              this.hasLoadedMetadataForCurrentTrack = true;
+              this.currentTrack.duration = evDur;
+              const qSlot = this.findQueueIndexByUid(this.currentTrack.queueUid);
+              if (qSlot >= 0) this.queue[qSlot].duration = evDur;
+              this.syncTrackDurationUi(evDur);
+            }
+            const t = this.currentTrack;
+            if (t) {
+              this.rememberTracks([t]);
+              this.db.upsertTrack(t).then(() => this.db.recordPlay(t.id)).catch(() => {});
+            }
+            this.updateChrome();
+            if (this.currentView === "now_playing" || this.currentView === "queue") void this.renderCurrentView();
+            this.startSpectrum();
+            if (t && !t.isLive && !this.offlineMode && navigator.onLine && !this.prefetchTimer) {
+              this.prefetchTimer = setTimeout(async () => {
+                if (reqId !== this.playRequestId || !this.shouldPlay || this.currentTrack?.id !== t.id) return;
+                const ctrl = new AbortController();
+                this.prefetchAbortCtrl = ctrl;
+                try {
+                  await this.preResolveNextInQueue(t.queueUid, reqId, ctrl.signal);
+                  if (!ctrl.signal.aborted && !t.hasOfflineBlob && t.streamUrl && reqId === this.playRequestId && this.shouldPlay && this.currentTrack?.id === t.id) {
+                    this.prefetchOfflineSilent(t);
+                  }
+                } catch (_) {}
+              }, 3000);
+            }
+          } else if (type === "paused") {
+            this.shouldPlay = false;
+            this.desiredPlaying = false;
+            this.isBuffering = false;
+            this.isResolvingTrack = false;
+            this.stopSpectrum();
+            this.updateChrome();
+          } else if (type === "timeupdate") {
+            if (!this.isSeeking && this.currentTrack && !this.currentTrack.isLive) {
+              const cur = Number.isFinite(Number(ev?.position)) ? Number(ev.position) : 0;
+              const evDur = Number.isFinite(Number(ev?.duration)) && Number(ev.duration) > 0 ? Number(ev.duration) : 0;
+              this.nativeCurrentPosSec = cur;
+              if (evDur > 0 && evDur <= 43200) {
+                this.hasLoadedMetadataForCurrentTrack = true;
+                this.currentTrack.duration = evDur;
+              }
+              const dur = evDur || Number(this.currentTrack.catalogDuration || this.currentTrack.duration || 0);
+              this.syncTimeUi(cur, dur);
+            }
+          } else if (type === "ended") {
+            this.stopSpectrum();
+            this.shouldPlay = true;
+            this.desiredPlaying = true;
+            this.playNext(true);
+          } else if (type === "error") {
+            this.stopSpectrum();
+            const reasonStr = String(ev?.reason || (ev?.statusCode ? `Error ${ev.statusCode}` : "Error ExoPlayer"));
+            this.lastPlayErrorReason = reasonStr;
+            console.warn("[VynCloud] ExoPlayer error:", reasonStr);
+            await this.tryRecoverAudioPlayback(reqId, reasonStr);
+          }
+        } catch (_) {}
+      });
+
       addListener("mediaAction", async (ev) => {
         try {
           const action = ev?.action;
@@ -2699,7 +2907,11 @@ class NyxoApp {
             this.unlockAudio();
             this.shouldPlay = true;
             this.desiredPlaying = true;
-            if (this.currentTrack && this.audio.paused) {
+            if (this.usingNativeExo) {
+              this.isBuffering = true;
+              this.updateChrome();
+              Promise.resolve(media.play?.()).catch(() => {});
+            } else if (this.currentTrack && this.audio.paused) {
               const targetVol = this.muted ? 0 : Math.max(0.05, Number(this.volume) || 0.85);
               await this.armPlaybackStart(this.playRequestId, targetVol, false);
             } else if (!this.currentTrack) {
@@ -2712,9 +2924,13 @@ class NyxoApp {
             this.isBuffering = false;
             this.isResolvingTrack = false;
             this.cleanupPendingPlaybackWaiters();
-            if (!this.audio.paused) this.audio.pause();
+            if (this.usingNativeExo) {
+              Promise.resolve(media.pause?.()).catch(() => {});
+            } else {
+              if (!this.audio.paused) this.audio.pause();
+              void this.syncNativePlaybackState("paused", this.playRequestId);
+            }
             this.updateChrome();
-            void this.syncNativePlaybackState("paused", this.playRequestId);
           } else if (action === "next") {
             this.shouldPlay = true;
             this.desiredPlaying = true;
@@ -2896,8 +3112,8 @@ class NyxoApp {
       Boolean(t) &&
       (this.isResolvingTrack ||
         this.isBuffering ||
-        (this.shouldPlay && (this.isPreparingTrack || this._awaitingCanPlayReqId === this.playRequestId || this.audio.paused || this.audio.readyState < 3)));
-    const isPlaying = !this.audio.paused && Boolean(t) && !isLoadingPlay;
+        (!this.usingNativeExo && this.shouldPlay && (this.isPreparingTrack || this.audio.paused || this.audio.readyState < 3)));
+    const isPlaying = Boolean(t) && !isLoadingPlay && (this.usingNativeExo ? this.shouldPlay : !this.audio.paused);
     const playGlyph = isPlaying ? "❚❚" : "▶";
     const btnMain = document.getElementById("btnPlayPause");
     const btnNp = document.getElementById("btnNpPlay");
